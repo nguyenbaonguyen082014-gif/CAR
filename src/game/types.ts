@@ -1,6 +1,6 @@
 export type ZoneId = 'freeway' | 'baseplate' | 'city' | 'airport' | 'desert';
 
-export type PlayMode = 'foot' | 'car' | 'aircraft';
+export type PlayMode = 'foot' | 'car' | 'bike' | 'boat' | 'aircraft';
 
 export type WeaponId =
   | 'fist'
@@ -46,6 +46,24 @@ export type CarStyle =
   | 'wedge'
   | 'rocket'
   | 'warp';
+
+export type BikeStyle =
+  | 'sport'
+  | 'superbike'
+  | 'cafe'
+  | 'cyber'
+  | 'dirt'
+  | 'cruiser'
+  | 'drag'
+  | 'tron'
+  | 'rocket';
+
+export type BoatStyle =
+  | 'speedcraft'
+  | 'catamaran'
+  | 'hydrofoil'
+  | 'offshore'
+  | 'turbine';
 
 export type CharacterAccessory =
   | 'visor'
@@ -102,6 +120,34 @@ export interface CarDef {
   tierLabel: string;
 }
 
+export interface BikeDef {
+  id: string;
+  name: string;
+  topSpeedMph: number;
+  accel: number;
+  handling: number;
+  primary: number;
+  secondary: number;
+  accent: number;
+  style: BikeStyle;
+  tierLabel: string;
+}
+
+export interface BoatDef {
+  id: string;
+  name: string;
+  topSpeedMph: number;
+  accel: number;
+  handling: number;
+  primary: number;
+  secondary: number;
+  accent: number;
+  style: BoatStyle;
+  tierLabel: string;
+  spawnPos: [number, number];
+  yaw: number;
+}
+
 export interface AircraftDef {
   id: string;
   name: string;
@@ -156,6 +202,8 @@ export interface HudSnapshot {
   utilityCooldowns: number[];
   selectedCharacterIndex: number;
   selectedCarIndex: number;
+  selectedBikeIndex: number;
+  selectedBoatIndex: number;
   selectedAircraftIndex: number;
   nearbyInteractPrompt: string | null;
   hitMarkerTimer: number;
@@ -173,10 +221,30 @@ export interface HudSnapshot {
   isSprinting: boolean;
   isAiming: boolean;
   firstPerson: boolean;
+  inWater: boolean;
   damageFlash: number;
   killFeed: string | null;
   muted: boolean;
+  dead: boolean;
+  deathCause: string | null;
+  deathLocation: string;
+  deathAnimTimer: number;
+  deathAnimDuration: number;
   ammoNote: string;
+  wantedStars: number;
+  wantedKills: number;
+  wantedDecayTimer: number;
+  playerX: number;
+  playerZ: number;
+  minimapCops: MinimapBlip[];
 }
 
-export type DrawerTab = 'none' | 'characters' | 'cars' | 'aircraft' | 'zones';
+export type PoliceUnitKind = 'car' | 'boat' | 'heli' | 'jet';
+
+export interface MinimapBlip {
+  x: number;
+  z: number;
+  kind: PoliceUnitKind;
+}
+
+export type DrawerTab = 'none' | 'characters' | 'cars' | 'bikes' | 'boats' | 'aircraft' | 'zones';

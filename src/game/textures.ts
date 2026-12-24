@@ -40,6 +40,7 @@ export interface ProceduralTextures {
   hazard: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   helipad: THREE.CanvasTexture;
+  ocean: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -322,6 +323,27 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   hpctx.fillRect(472, 246, 28, 20);
   const helipad = reg(finalizeTexture(hpc, 1, 1, maxAnisotropy));
 
+  // Ocean water surface with layered wave highlights & deep cerulean swells
+  const [oc, octx] = makeCanvas(512, 512);
+  octx.fillStyle = '#0c4a6e';
+  octx.fillRect(0, 0, 512, 512);
+  for (let y = 0; y < 512; y += 16) {
+    const grad = octx.createLinearGradient(0, y, 0, y + 16);
+    grad.addColorStop(0, '#0a4366');
+    grad.addColorStop(0.5, '#0e628f');
+    grad.addColorStop(1, '#0a4366');
+    octx.fillStyle = grad;
+    octx.fillRect(0, y, 512, 16);
+  }
+  for (let i = 0; i < 420; i++) {
+    const wx = Math.random() * 512;
+    const wy = Math.random() * 512;
+    const ww = 18 + Math.random() * 44;
+    octx.fillStyle = Math.random() > 0.35 ? 'rgba(56, 189, 248, 0.16)' : 'rgba(224, 242, 254, 0.22)';
+    octx.fillRect(wx, wy, ww, 2 + Math.random() * 2);
+  }
+  const ocean = reg(finalizeTexture(oc, 120, 120, maxAnisotropy));
+
   return {
     asphalt,
     roadStripe,
@@ -337,6 +359,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     hazard,
     contactShadow,
     helipad,
+    ocean,
     dispose: () => {
       for (const t of all) t.dispose();
     },

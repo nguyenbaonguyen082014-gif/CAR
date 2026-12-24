@@ -23,7 +23,9 @@ const INITIAL_HUD: HudSnapshot = {
   activeUtilityIndex: 0,
   utilityCooldowns: UTILITIES.map(() => 0),
   selectedCharacterIndex: 0,
-  selectedCarIndex: 2,
+  selectedCarIndex: 7,
+  selectedBikeIndex: 0,
+  selectedBoatIndex: 0,
   selectedAircraftIndex: 0,
   nearbyInteractPrompt: null,
   hitMarkerTimer: 0,
@@ -41,10 +43,22 @@ const INITIAL_HUD: HudSnapshot = {
   isSprinting: false,
   isAiming: false,
   firstPerson: false,
+  inWater: false,
   damageFlash: 0,
   killFeed: null,
   muted: false,
+  dead: false,
+  deathCause: null,
+  deathLocation: '',
+  deathAnimTimer: 0,
+  deathAnimDuration: 5,
   ammoNote: 'LMB / F Fire',
+  wantedStars: 0,
+  wantedKills: 0,
+  wantedDecayTimer: 0,
+  playerX: 0,
+  playerZ: 42,
+  minimapCops: [],
 };
 
 export default function App() {
@@ -74,6 +88,8 @@ export default function App() {
         onTeleport={(z) => engineRef.current?.teleportToZone(z)}
         onSelectCharacter={(i) => engineRef.current?.selectCharacter(i)}
         onSelectCar={(i) => engineRef.current?.selectCar(i, true)}
+        onSelectBike={(i) => engineRef.current?.selectBike(i, true)}
+        onSelectBoat={(i) => engineRef.current?.selectBoat(i, true)}
         onSelectAircraft={(i) => engineRef.current?.summonAndEnterAircraft(i)}
         onEquipWeapon={(slot) => engineRef.current?.equipWeapon(slot)}
         onCycleUtility={() => engineRef.current?.cycleUtility(1)}
@@ -82,6 +98,8 @@ export default function App() {
         onAircraftAction={(a) => engineRef.current?.triggerAircraftAction(a)}
         onToggleFirstPerson={() => engineRef.current?.toggleFirstPerson()}
         onToggleMute={() => engineRef.current?.setMuted(!hud.muted)}
+        onRespawn={(atHub) => engineRef.current?.respawnPlayer(atHub)}
+        onSkipDeathAnim={() => engineRef.current?.skipDeathAnim()}
       />
     </div>
   );

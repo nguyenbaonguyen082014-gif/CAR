@@ -1,5 +1,15 @@
 import * as THREE from 'three';
-import { AIRCRAFT, ROAD_WIDTH, WORLD_RING_RADIUS } from './data';
+import {
+  AIRCRAFT,
+  CITY_AVENUE_WIDTH,
+  DESERT_ROAD_WIDTH,
+  DESERT_VILLAGE_CENTER,
+  ROAD_WIDTH,
+  TAXIWAY_MAIN_WIDTH,
+  TAXIWAY_SIDE_WIDTH,
+  WATER_LEVEL,
+  WORLD_RING_RADIUS,
+} from './data';
 import { ProceduralTextures } from './textures';
 import { ZoneId } from './types';
 
@@ -32,7 +42,13 @@ export interface ObstacleBox {
   maxX: number;
   minZ: number;
   maxZ: number;
+  minY?: number;
   topY: number;
+  shape?: 'box' | 'cylinder';
+  cx?: number;
+  cz?: number;
+  radius?: number;
+  topRadius?: number;
 }
 
 export interface WorldHandles {
@@ -42,9 +58,12 @@ export interface WorldHandles {
   obstacles: ObstacleBox[];
   radarDish: THREE.Object3D;
   groundHeightAt: (x: number, z: number) => number;
+  rampSlopeAt: (x: number, z: number, fx: number, fz: number) => number;
+  isWaterAt: (x: number, z: number) => boolean;
   getZoneAt: (x: number, z: number) => ZoneId;
   aircraftSpawns: Array<{ x: number; y: number; z: number; yaw: number; defIndex: number }>;
   skyMesh: THREE.Mesh;
+  oceanMesh: THREE.Mesh;
 }
 
 function makeGantrySign(text: string, sub: string, colorHex: string): THREE.CanvasTexture {
@@ -87,6 +106,13 @@ const ZONE_SLAB_THICKNESS = 0.7;
 
 export const AIRPORT_RUNWAY_ZS = [5900, 6250, 6650, 7050];
 
+// Exact City Island fountain & park pond basins that pedestrians and benches must stay out of
+export const CITY_WATER_FEATURES: ReadonlyArray<{ x: number; z: number; r: number }> = [
+  { x: 6000, z: 0, r: 80 }, // Grand Central Fountain
+  { x: 6250, z: -250, r: 90 }, // Central Park Pond
+  { x: 4250, z: 1750, r: 90 }, // Southwest Park Pond
+];
+
 // Simple deterministic pseudo-random helper so layouts stay consistent and intentional
 function seeded(n: number): number {
   const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
@@ -100,23 +126,70 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   const obstacles: ObstacleBox[] = [];
   let nextTargetId = 1;
 
-  // Vast outer meadow ground covering the full 25x-area world
-  const outerTex = tex.grass.clone();
-  outerTex.needsUpdate = true;
-  outerTex.repeat.set(220, 220);
-  const outerGround = new THREE.Mesh(
-    new THREE.PlaneGeometry(28000, 28000),
+  // Vast Ocean water plane covering the entire archipelago world
+  const oceanTex = tex.ocean.clone();
+  oceanTex.needsUpdate = true;
+  oceanTex.repeat.set(200, 200);
+  const oceanMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(34000, 34000),
     new THREE.MeshStandardMaterial({
-      map: outerTex,
-      roughness: 0.96,
-      metalness: 0.0,
+      map: oceanTex,
+      color: 0x0ea5e9,
+      roughness: 0.16,
+      metalness: 0.35,
     })
   );
-  outerGround.rotation.x = -Math.PI / 2;
-  outerGround.position.y = -0.8;
-  outerGround.receiveShadow = true;
-  outerGround.frustumCulled = false;
-  root.add(outerGround);
+  oceanMesh.rotation.x = -Math.PI / 2;
+  oceanMesh.position.y = WATER_LEVEL;
+  oceanMesh.receiveShadow = true;
+  oceanMesh.frustumCulled = false;
+  root.add(oceanMesh);
+
+  // Dark deep seabed far underneath so ocean edges never reveal sky underneath
+  const seabed = new THREE.Mesh(
+    new THREE.PlaneGeometry(36000, 36000),
+    new THREE.MeshBasicMaterial({ color: 0x06233a })
+  );
+  seabed.rotation.x = -Math.PI / 2;
+  seabed.position.y = WATER_LEVEL - 28;
+  seabed.frustumCulled = false;
+  root.add(seabed);
+
+  // Helper to build raised rocky/sandy coastal island cliff bases dropping cleanly into the ocean
+  const cliffMat = new THREE.MeshStandardMaterial({ color: 0x9c8265, roughness: 0.94, metalness: 0.02 });
+  const beachMat = new THREE.MeshStandardMaterial({ color: 0xd9be8c, roughness: 0.92, metalness: 0.0 });
+  const addIslandBase = (cx: number, cz: number, w: number, d: number, topY = ZONE_SLAB_TOP, tint = 0x9c8265) => {
+    const h = topY - (WATER_LEVEL - 14);
+    const mat = tint === 0x9c8265 ? cliffMat : new THREE.MeshStandardMaterial({ color: tint, roughness: 0.94, metalness: 0.02 });
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 55, h, d + 55), mat);
+    plinth.position.set(cx, topY - h / 2 - 0.35, cz);
+    plinth.receiveShadow = true;
+    plinth.frustumCulled = false;
+    root.add(plinth);
+    // Subtle wider sandy shoal ledge right at waterline
+    const shoal = new THREE.Mesh(new THREE.BoxGeometry(w + 135, 3.2, d + 135), beachMat);
+    shoal.position.set(cx, WATER_LEVEL - 0.8, cz);
+    shoal.receiveShadow = true;
+    shoal.frustumCulled = false;
+    root.add(shoal);
+  };
+
+  // Central Freeway Hub Island (lush meadow island around showroom & plaza)
+  const hubGrassTex = tex.grass.clone();
+  hubGrassTex.needsUpdate = true;
+  hubGrassTex.repeat.set(22, 22);
+  const hubIsland = new THREE.Mesh(
+    new THREE.CylinderGeometry(420, 480, 18, 40),
+    [beachMat, new THREE.MeshStandardMaterial({ map: hubGrassTex, roughness: 0.92 }), cliffMat]
+  );
+  hubIsland.position.set(0, -9.15, 0);
+  hubIsland.receiveShadow = true;
+  hubIsland.frustumCulled = false;
+  root.add(hubIsland);
+  const hubShoal = new THREE.Mesh(new THREE.CylinderGeometry(515, 560, 4.0, 40), beachMat);
+  hubShoal.position.set(0, WATER_LEVEL - 0.8, 0);
+  hubShoal.frustumCulled = false;
+  root.add(hubShoal);
 
   // Sky gradient dome covering the full expanded world
   const skyGeo = new THREE.SphereGeometry(22000, 32, 20);
@@ -414,11 +487,42 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   ewRoad.rotation.y = Math.PI / 2;
 
   // Central Freeway Interchange Plaza (showroom hub!)
-  const hubPad = new THREE.Mesh(new THREE.CylinderGeometry(78, 82, 0.38, 40), asphaltFlatMat);
+  const hubPad = new THREE.Mesh(new THREE.CylinderGeometry(118, 124, 0.38, 40), asphaltFlatMat);
   hubPad.position.set(0, 0, 0);
   hubPad.receiveShadow = true;
   hubPad.frustumCulled = false;
   root.add(hubPad);
+
+  // Instanced concrete bridge piers supporting the over-ocean expressways & ring highway
+  const pierGeo = new THREE.CylinderGeometry(2.8, 3.6, Math.abs(WATER_LEVEL) + 12, 8);
+  const pierMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.85, metalness: 0.1 });
+  const pierPts: Array<[number, number]> = [];
+  for (let d = 560; d <= 3600; d += 380) {
+    for (const s of [-16, 16]) {
+      pierPts.push([s, -d], [s, d], [-d, s], [d, s]);
+    }
+  }
+  for (let i = 0; i < 64; i++) {
+    const a = (i / 64) * Math.PI * 2;
+    const rx = Math.cos(a) * WORLD_RING_RADIUS;
+    const rz = Math.sin(a) * WORLD_RING_RADIUS;
+    if (rz < -3700 && Math.abs(rx) < 2300) continue;
+    if (rz > 4200 && Math.abs(rx) < 3150) continue;
+    if (rx > 3550 && Math.abs(rz) < 2450) continue;
+    if (rx < -3550 && Math.abs(rz) < 2450) continue;
+    pierPts.push([rx, rz]);
+  }
+  const pierInst = new THREE.InstancedMesh(pierGeo, pierMat, pierPts.length);
+  pierPts.forEach(([px, pz], i) => {
+    dummy.position.set(px, WATER_LEVEL / 2 - 4, pz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    pierInst.setMatrixAt(i, dummy.matrix);
+  });
+  pierInst.computeBoundingSphere();
+  pierInst.frustumCulled = false;
+  root.add(pierInst);
 
   // Colossal Circular Perimeter Freeway Ring (r = 6000)
   const ringShape = new THREE.Shape();
@@ -479,14 +583,14 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     g.position.set(x, 0, z);
     g.rotation.y = ry;
     const pL = new THREE.Mesh(new THREE.CylinderGeometry(0.8, 1.0, 19, 10), steelMat);
-    pL.position.set(-31, 9.5, 0);
+    pL.position.set(-23.5, 9.5, 0);
     const pR = pL.clone();
-    pR.position.x = 31;
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(66, 1.6, 1.6), steelMat);
+    pR.position.x = 23.5;
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(50, 1.6, 1.6), steelMat);
     beam.position.set(0, 18.2, 0);
     const signTex = makeGantrySign(title, sub, accent);
     const sign = new THREE.Mesh(
-      new THREE.BoxGeometry(30, 6.8, 0.65),
+      new THREE.BoxGeometry(28, 6.4, 0.65),
       [
         steelMat,
         steelMat,
@@ -505,22 +609,22 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
 
     const cosR = Math.cos(ry);
     const sinR = Math.sin(ry);
-    for (const side of [-31, 31]) {
+    for (const side of [-23.5, 23.5]) {
       const px = x + side * cosR;
       const pz = z - side * sinR;
       obstacles.push({ minX: px - 1.4, maxX: px + 1.4, minZ: pz - 1.4, maxZ: pz + 1.4, topY: 19 });
     }
   };
-  addGantry(0, -145, 0, 'BASEPLATE', 'NORTH · 4.6KM STUNT GRID', '#94A3B8');
-  addGantry(0, 145, Math.PI, 'AIRPORT', 'SOUTH · 4 MEGA RUNWAYS', '#38BDF8');
-  addGantry(145, 0, -Math.PI / 2, 'CITY METROPOLIS', 'EAST · 100+ SKYSCRAPERS', '#06B6D4');
-  addGantry(-145, 0, Math.PI / 2, 'DESERT CANYON', 'WEST · RED ROCK VALLEY', '#EA580C');
+  addGantry(0, -165, 0, 'BASEPLATE ISLAND', 'NORTH · ALL RAMPS & TARGETS', '#94A3B8');
+  addGantry(0, 165, Math.PI, 'AIRPORT ISLAND', 'SOUTH · 4 MEGA RUNWAYS', '#38BDF8');
+  addGantry(165, 0, -Math.PI / 2, 'CITY ISLAND', 'EAST · 100x TRAFFIC & CROWDS', '#06B6D4');
+  addGantry(-165, 0, Math.PI / 2, 'DESERT ISLAND', 'WEST · RED ROCK CANYON', '#EA580C');
 
   // Streetlight poles along expressways (instanced out to ±3400)
   const poleGeo = new THREE.CylinderGeometry(0.28, 0.38, 16, 6);
   const polePositions: Array<[number, number]> = [];
   for (let d = 260; d <= 3400; d += 260) {
-    polePositions.push([-32, -d], [32, -d], [-32, d], [32, d], [-d, -32], [-d, 32], [d, -32], [d, 32]);
+    polePositions.push([-24, -d], [24, -d], [-24, d], [24, d], [-d, -24], [-d, 24], [d, -24], [d, 24]);
   }
   const poleInst = new THREE.InstancedMesh(poleGeo, steelMat, polePositions.length);
   const lampHeadGeo = new THREE.BoxGeometry(1.6, 0.45, 1.6);
@@ -540,25 +644,13 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   lampInst.computeBoundingSphere();
   root.add(poleInst, lampInst);
 
-  // Freeway ramps & mid-highway aerial targets
-  addRamp(0, -450, 22, 36, 8.2, 'N');
-  addRamp(0, 450, 22, 36, 8.2, 'S');
-  addRamp(480, 0, 22, 36, 8.2, 'E');
-  addRamp(-480, 0, 22, 36, 8.2, 'W');
-  addRamp(0, -2100, 24, 42, 10.5, 'N');
-  addRamp(0, 2100, 24, 42, 10.5, 'S');
-  addRamp(2100, 0, 24, 42, 10.5, 'E');
-  addRamp(-2100, 0, 24, 42, 10.5, 'W');
-  addTarget(44, 0, 0, 'crate', 'freeway');
-  addTarget(-44, 0, 0, 'crate', 'freeway');
-  addTarget(0, 48, -900, 'balloon', 'freeway');
-  addTarget(0, 52, 900, 'balloon', 'freeway');
-  addTarget(1200, 54, 0, 'balloon', 'freeway');
-  addTarget(-1200, 54, 0, 'balloon', 'freeway');
+  // (All ramps & targets have been moved exclusively to Baseplate Island!)
 
   // =========================================================================
-  // 2. BASEPLATE ZONE (0, 0, -6000) — Gigantic 4600×4600 (25× area!)
+  // 2. BASEPLATE ISLAND (0, 0, -6000) — Gigantic 4600×4600 Proving Ground
+  //    Hosts ALL ramps and ALL destructible targets in the entire game!
   // =========================================================================
+  addIslandBase(0, -6000, 4600, 4600, ZONE_SLAB_TOP, 0x64748b);
   const bpTex = tex.baseplate.clone();
   bpTex.needsUpdate = true;
   bpTex.repeat.set(240, 240);
@@ -571,7 +663,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   bpSlab.frustumCulled = false;
   root.add(bpSlab);
 
-  // Stunt grid ramps spread across the giant 4.6km proving ground
+  // ALL stunt ramps across the entire game consolidated inside Baseplate Island!
   const bpRamps: Array<[number, number, number, number, number, RampDef['dir']]> = [
     [-220, -5200, 28, 44, 13.5, 'N'],
     [220, -5200, 28, 44, 13.5, 'S'],
@@ -591,6 +683,26 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     [-1450, -7400, 32, 48, 15.0, 'E'],
     [1450, -7400, 32, 48, 15.0, 'W'],
     [0, -4550, 32, 48, 14.0, 'N'],
+    // Relocated ramps formerly on Freeway, Airport & Desert:
+    [-380, -4450, 24, 38, 9.5, 'N'],
+    [380, -4450, 24, 38, 9.5, 'N'],
+    [-760, -4600, 26, 42, 11.5, 'E'],
+    [760, -4600, 26, 42, 11.5, 'W'],
+    [-920, -5850, 28, 44, 13.0, 'N'],
+    [920, -5850, 28, 44, 13.0, 'S'],
+    [-1850, -5300, 30, 46, 14.5, 'E'],
+    [1850, -5300, 30, 46, 14.5, 'W'],
+    [-1900, -6750, 32, 48, 15.5, 'N'],
+    [1900, -6750, 32, 48, 15.5, 'S'],
+    [-420, -7750, 34, 52, 16.5, 'E'],
+    [420, -7750, 34, 52, 16.5, 'W'],
+    [-1080, -7750, 30, 46, 14.0, 'N'],
+    [1080, -7750, 30, 46, 14.0, 'N'],
+    [0, -6600, 36, 54, 17.5, 'N'],
+    [-1500, -4300, 28, 44, 12.5, 'S'],
+    [1500, -4300, 28, 44, 12.5, 'S'],
+    [-480, -6150, 30, 44, 13.5, 'W'],
+    [480, -6150, 30, 44, 13.5, 'E'],
   ];
   for (const [rx, rz, rw, rl, rh, dir] of bpRamps) addRamp(rx, rz, rw, rl, rh, dir);
 
@@ -654,7 +766,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   bpInst.frustumCulled = false;
   root.add(bpInst);
 
-  // Baseplate targets distributed across the 4.6km course
+  // ALL destructible targets across the entire game consolidated in Baseplate Island!
   const bpTargetSpots: Array<[number, number, number, TargetEntity['kind']]> = [
     [-160, 0, -5100, 'ground'],
     [160, 0, -5100, 'ground'],
@@ -674,12 +786,73 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     [0, 92, -7400, 'balloon'],
     [-1450, 68, -5050, 'balloon'],
     [1450, 68, -5050, 'balloon'],
+    // Consolidated targets from Freeway, City, Airport & Desert:
+    [-320, 0, -4600, 'crate'],
+    [320, 0, -4600, 'crate'],
+    [-580, 0, -4820, 'ground'],
+    [580, 0, -4820, 'ground'],
+    [-980, 0, -4780, 'fuel'],
+    [980, 0, -4780, 'fuel'],
+    [-1520, 0, -4760, 'radar'],
+    [1520, 0, -4760, 'radar'],
+    [-420, 0, -5520, 'fuel'],
+    [420, 0, -5520, 'ground'],
+    [-880, 0, -5550, 'crate'],
+    [880, 0, -5550, 'radar'],
+    [-1420, 0, -5580, 'ground'],
+    [1420, 0, -5580, 'fuel'],
+    [-360, 0, -6380, 'radar'],
+    [360, 0, -6380, 'fuel'],
+    [-760, 0, -6620, 'ground'],
+    [760, 0, -6620, 'ground'],
+    [-1320, 0, -6650, 'crate'],
+    [1320, 0, -6650, 'radar'],
+    [-1880, 0, -6220, 'fuel'],
+    [1880, 0, -6220, 'fuel'],
+    [-480, 0, -7420, 'ground'],
+    [480, 0, -7420, 'fuel'],
+    [-1220, 0, -7640, 'radar'],
+    [1220, 0, -7640, 'ground'],
+    [-1820, 0, -7640, 'crate'],
+    [1820, 0, -7640, 'fuel'],
+    [-260, 0, -4250, 'ground'],
+    [260, 0, -4250, 'fuel'],
+    [-780, 0, -4250, 'crate'],
+    [780, 0, -4250, 'crate'],
+    [-1280, 0, -4250, 'radar'],
+    [1280, 0, -4250, 'radar'],
+    [-1950, 0, -4950, 'ground'],
+    [1950, 0, -4950, 'ground'],
+    [-1950, 0, -5720, 'fuel'],
+    [1950, 0, -5720, 'fuel'],
+    [-640, 0, -7920, 'radar'],
+    [640, 0, -7920, 'radar'],
+    [0, 0, -7950, 'fuel'],
+    [-1560, 0, -7920, 'ground'],
+    [1560, 0, -7920, 'ground'],
+    [-280, 0, -6850, 'crate'],
+    [280, 0, -6850, 'crate'],
+    [-520, 82, -4900, 'balloon'],
+    [520, 86, -4900, 'balloon'],
+    [-1120, 96, -5400, 'balloon'],
+    [1120, 98, -5400, 'balloon'],
+    [-460, 112, -6200, 'balloon'],
+    [460, 116, -6200, 'balloon'],
+    [-1680, 108, -6400, 'balloon'],
+    [1680, 114, -6400, 'balloon'],
+    [-920, 128, -7150, 'balloon'],
+    [920, 132, -7150, 'balloon'],
+    [-1540, 140, -7520, 'balloon'],
+    [1540, 142, -7520, 'balloon'],
+    [0, 124, -4680, 'balloon'],
+    [0, 148, -6700, 'balloon'],
   ];
   for (const [tx, ty, tz, kind] of bpTargetSpots) addTarget(tx, ty, tz, kind, 'baseplate');
 
   // =========================================================================
-  // 3. CITY ZONE (6000, 0, 0) — Sprawling 4900×4900 Metropolis (25× area!)
+  // 3. CITY ISLAND (6000, 0, 0) — Sprawling 4900×4900 Metropolis
   // =========================================================================
+  addIslandBase(6000, 0, 4900, 4900, ZONE_SLAB_TOP, 0x6b7280);
   const cityTex = tex.concrete.clone();
   cityTex.needsUpdate = true;
   cityTex.repeat.set(140, 140);
@@ -692,13 +865,13 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   cityGround.frustumCulled = false;
   root.add(cityGround);
 
-  // 9 N-S + 9 E-W thick raised city avenues (every 500 units!)
+  // 9 N-S + 9 E-W thick raised city avenues (3/4 width = 33 units, every 500 units!)
   const aveTex = tex.roadStripe.clone();
   aveTex.needsUpdate = true;
   aveTex.repeat.set(1, 90);
   for (let offset = -2000; offset <= 2000; offset += 500) {
-    addRoadSlab(6000 + offset, 0, 44, 4800, 0.12, aveTex);
-    const ewAve = addRoadSlab(6000, offset, 44, 4800, 0.14, aveTex);
+    addRoadSlab(6000 + offset, 0, CITY_AVENUE_WIDTH, 4800, 0.12, aveTex);
+    const ewAve = addRoadSlab(6000, offset, CITY_AVENUE_WIDTH, 4800, 0.14, aveTex);
     ewAve.rotation.y = Math.PI / 2;
   }
 
@@ -712,7 +885,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   const beaconGeo = new THREE.SphereGeometry(2.2, 8, 8);
   const beaconMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
 
-  type BldgRec = { cx: number; cz: number; w: number; h: number; d: number; tint: number };
+  type BldgRec = { cx: number; cz: number; w: number; h: number; d: number; tint: number; baseY?: number };
   const towersA: BldgRec[] = [];
   const towersB: BldgRec[] = [];
   const towersC: BldgRec[] = [];
@@ -786,11 +959,51 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       root.add(deck, roof);
       for (let i = 0; i < 8; i++) {
         const a = (i / 8) * Math.PI * 2;
+        const px = cx + Math.cos(a) * 24;
+        const pz = cz + Math.sin(a) * 24;
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.0, 13, 6), gazeboMat);
-        post.position.set(cx + Math.cos(a) * 24, 7.5, cz + Math.sin(a) * 24);
+        post.position.set(px, 7.5, pz);
         root.add(post);
+        obstacles.push({
+          minX: px - 1,
+          maxX: px + 1,
+          minZ: pz - 1,
+          maxZ: pz + 1,
+          minY: 1,
+          topY: 14,
+          shape: 'cylinder',
+          cx: px,
+          cz: pz,
+          radius: 1.0,
+        });
       }
-      obstacles.push({ minX: cx - 28, maxX: cx + 28, minZ: cz - 28, maxZ: cz + 28, topY: 20 });
+      // Circular deck & elevated cone roof (open interior underneath!)
+      obstacles.push({
+        minX: cx - 30,
+        maxX: cx + 30,
+        minZ: cz - 30,
+        maxZ: cz + 30,
+        minY: 0,
+        topY: 1.4,
+        shape: 'cylinder',
+        cx,
+        cz,
+        radius: 30,
+        topRadius: 28,
+      });
+      obstacles.push({
+        minX: cx - 34,
+        maxX: cx + 34,
+        minZ: cz - 34,
+        maxZ: cz + 34,
+        minY: 12,
+        topY: 28,
+        shape: 'cylinder',
+        cx,
+        cz,
+        radius: 34,
+        topRadius: 1.5,
+      });
     } else if (style === 'pitch') {
       // Green recreation sports field with crisp white boundary & center circle
       const border = new THREE.Mesh(new THREE.PlaneGeometry(280, 180), pitchLineMat);
@@ -826,12 +1039,21 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       });
     }
 
-    // Park benches along the stone walking paths
+    // Park benches along the outer stone walking paths (well clear of fountains, ponds & gazebos)
     if (style !== 'pitch') {
+      const benchCandidates: Array<{ x: number; z: number; ry: number }> = [];
       for (const side of [-1, 1]) {
-        benchPositions.push({ x: cx + side * 62, z: cz + 14, ry: 0 });
-        benchPositions.push({ x: cx + side * 62, z: cz - 14, ry: Math.PI });
-        benchPositions.push({ x: cx + 14, z: cz + side * 62, ry: Math.PI / 2 });
+        benchCandidates.push({ x: cx + side * 124, z: cz + 14, ry: 0 });
+        benchCandidates.push({ x: cx + side * 124, z: cz - 14, ry: Math.PI });
+        benchCandidates.push({ x: cx + 14, z: cz + side * 124, ry: Math.PI / 2 });
+        benchCandidates.push({ x: cx - 14, z: cz + side * 124, ry: -Math.PI / 2 });
+      }
+      for (const b of benchCandidates) {
+        if (Math.hypot(b.x - 6000, b.z) < 96) continue; // Keep strictly clear of Grand Central Fountain
+        if (style === 'pond' && Math.hypot(b.x - cx, b.z - cz) < 102) continue;
+        if (style === 'gazebo' && Math.hypot(b.x - cx, b.z - cz) < 46) continue;
+        if (CITY_WATER_FEATURES.some((wf) => Math.hypot(b.x - wf.x, b.z - wf.z) < wf.r + 8)) continue;
+        benchPositions.push(b);
       }
     }
 
@@ -843,6 +1065,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       const fx = cx + Math.cos(ang) * dist;
       const fz = cz + Math.sin(ang) * dist;
       if (Math.abs(fx - cx) > w / 2 - 22 || Math.abs(fz - cz) > d / 2 - 22) continue;
+      if (CITY_WATER_FEATURES.some((wf) => Math.hypot(fx - wf.x, fz - wf.z) < wf.r + 6)) continue;
       flowerPositions.push({ x: fx, z: fz, col: flowerColors[i % flowerColors.length] });
     }
   };
@@ -867,7 +1090,19 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
             );
             water.position.set(6000, 2.65, 0);
             root.add(basin, water);
-            obstacles.push({ minX: 6000 - 74, maxX: 6000 + 74, minZ: -74, maxZ: 74, topY: 2.8 });
+            obstacles.push({
+              minX: 6000 - 76,
+              maxX: 6000 + 76,
+              minZ: -76,
+              maxZ: 76,
+              minY: 0,
+              topY: 2.75,
+              shape: 'cylinder',
+              cx: 6000,
+              cz: 0,
+              radius: 76,
+              topRadius: 72,
+            });
           }
         } else if (bi === 2 && bj === 4) {
           addParkLawn(blockX, blockZ, 444, 444, 'flowers');
@@ -949,51 +1184,106 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
         // Wide architectural street-level podium anchoring corner skyscrapers to the sidewalk
         if (h > 95) {
           const podH = 14 + Math.round(s2 * 10);
+          const podW = w + 18;
+          const podD = d + 18;
           podiums.push({
             cx,
             cz,
-            w: w + 18,
+            w: podW,
             h: podH,
-            d: d + 18,
+            d: podD,
             tint: 0x3b4454,
           });
-        }
-
-        // Stepped setback crown tier on tall skyscrapers (no spire/crown collision gap!)
-        let topH = h;
-        const hasSetback = h > 190 && s2 > 0.35;
-        const nearParkEdge = Math.abs(bxOff) <= 750 && Math.abs(bzOff) <= 750 && si === 0 && h > 170;
-        if (hasSetback && cityHelipads.length < 8 && nearParkEdge) {
-          // Reserve flat wide skyscraper roof for an iconic City rooftop helipad!
-          cityHelipads.push({ x: cx, y: h + 4.4, z: cz });
-        } else if (hasSetback) {
-          const tierW = Math.round(w * 0.62);
-          const tierD = Math.round(d * 0.62);
-          const tierH = Math.round(40 + s * 55);
-          setbacks.push({ cx, cz, w: tierW, h: tierH, d: tierD, tint: rec.tint });
-          topH = h + tierH;
-          if (topH > 290) {
-            spires.push({ x: cx, y: topH, z: cz });
-          }
-        } else if (h > 70 && s > 0.25) {
-          // Rooftop mechanical / HVAC penthouse box for crisp aerial silhouette
-          penthouses.push({
-            cx: cx + (s2 - 0.5) * w * 0.25,
-            cz: cz + (s3 - 0.5) * d * 0.25,
-            w: Math.max(20, Math.round(w * 0.28)),
-            h: 10 + Math.round(s * 8),
-            d: Math.max(20, Math.round(d * 0.28)),
-            tint: 0x475569,
+          obstacles.push({
+            minX: cx - podW / 2,
+            maxX: cx + podW / 2,
+            minZ: cz - podD / 2,
+            maxZ: cz + podD / 2,
+            minY: 0,
+            topY: podH,
           });
         }
 
+        // Main tower shaft + roof cap overhang (matches rendered roof slab at y = h + 4.4)
+        const roofCapY = h + 4.4;
         obstacles.push({
           minX: cx - w / 2,
           maxX: cx + w / 2,
           minZ: cz - d / 2,
           maxZ: cz + d / 2,
-          topY: topH,
+          minY: 0,
+          topY: h,
         });
+        obstacles.push({
+          minX: cx - (w + 4) / 2,
+          maxX: cx + (w + 4) / 2,
+          minZ: cz - (d + 4) / 2,
+          maxZ: cz + (d + 4) / 2,
+          minY: h,
+          topY: roofCapY,
+        });
+
+        // Stepped setback crown tier on tall skyscrapers (exact stacked hitbox, zero invisible ledges!)
+        const hasSetback = h > 190 && s2 > 0.35;
+        const nearParkEdge = Math.abs(bxOff) <= 750 && Math.abs(bzOff) <= 750 && si === 0 && h > 170;
+        if (hasSetback && cityHelipads.length < 8 && nearParkEdge) {
+          // Reserve flat wide skyscraper roof for an iconic City rooftop helipad!
+          cityHelipads.push({ x: cx, y: roofCapY, z: cz });
+        } else if (hasSetback) {
+          const tierW = Math.round(w * 0.62);
+          const tierD = Math.round(d * 0.62);
+          const tierH = Math.round(40 + s * 55);
+          setbacks.push({ cx, cz, w: tierW, h: tierH, d: tierD, tint: rec.tint, baseY: roofCapY });
+          obstacles.push({
+            minX: cx - tierW / 2,
+            maxX: cx + tierW / 2,
+            minZ: cz - tierD / 2,
+            maxZ: cz + tierD / 2,
+            minY: roofCapY,
+            topY: roofCapY + tierH,
+          });
+          const crownTop = roofCapY + tierH;
+          if (crownTop > 290) {
+            spires.push({ x: cx, y: crownTop, z: cz });
+            obstacles.push({
+              minX: cx - 2.6,
+              maxX: cx + 2.6,
+              minZ: cz - 2.6,
+              maxZ: cz + 2.6,
+              minY: crownTop,
+              topY: crownTop + 56,
+              shape: 'cylinder',
+              cx,
+              cz,
+              radius: 2.6,
+              topRadius: 0.9,
+            });
+          }
+        } else if (h > 70 && s > 0.25) {
+          // Rooftop mechanical / HVAC penthouse box with matching hitbox
+          const phX = cx + (s2 - 0.5) * w * 0.25;
+          const phZ = cz + (s3 - 0.5) * d * 0.25;
+          const phW = Math.max(20, Math.round(w * 0.28));
+          const phH = 10 + Math.round(s * 8);
+          const phD = Math.max(20, Math.round(d * 0.28));
+          penthouses.push({
+            cx: phX,
+            cz: phZ,
+            w: phW,
+            h: phH,
+            d: phD,
+            tint: 0x475569,
+            baseY: roofCapY,
+          });
+          obstacles.push({
+            minX: phX - phW / 2,
+            maxX: phX + phW / 2,
+            minZ: phZ - phD / 2,
+            maxZ: phZ + phD / 2,
+            minY: roofCapY,
+            topY: roofCapY + phH,
+          });
+        }
       });
 
       // Add a bonus slender centerpiece tower inside busy downtown blocks so streets feel truly stacked!
@@ -1002,6 +1292,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
         const h = Math.round((1 - distFromCore * 0.45) * (150 + s * 170) + 65);
         const w = 78;
         const d = 78;
+        const roofCapY = h + 4.4;
         const rec: BldgRec = {
           cx: blockX,
           cz: blockZ,
@@ -1012,23 +1303,47 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
         };
         if (seeded(seed * 31) > 0.5) towersA.push(rec);
         else towersB.push(rec);
-        if (h > 250) spires.push({ x: blockX, y: h, z: blockZ });
         obstacles.push({
           minX: blockX - w / 2,
           maxX: blockX + w / 2,
           minZ: blockZ - d / 2,
           maxZ: blockZ + d / 2,
+          minY: 0,
           topY: h,
         });
+        obstacles.push({
+          minX: blockX - (w + 4) / 2,
+          maxX: blockX + (w + 4) / 2,
+          minZ: blockZ - (d + 4) / 2,
+          maxZ: blockZ + (d + 4) / 2,
+          minY: h,
+          topY: roofCapY,
+        });
+        if (h > 250) {
+          spires.push({ x: blockX, y: roofCapY, z: blockZ });
+          obstacles.push({
+            minX: blockX - 2.6,
+            maxX: blockX + 2.6,
+            minZ: blockZ - 2.6,
+            maxZ: blockZ + 2.6,
+            minY: roofCapY,
+            topY: roofCapY + 56,
+            shape: 'cylinder',
+            cx: blockX,
+            cz: blockZ,
+            radius: 2.6,
+            topRadius: 0.9,
+          });
+        }
       }
     }
   }
 
-  // Street-lining shade trees along every major City avenue (outside intersections!)
+  // Street-lining shade trees along every major City avenue (outside intersections & narrower 3/4 road!)
   for (let offset = -2000; offset <= 2000; offset += 500) {
     for (let z = -2250; z <= 2250; z += 500) {
-      treePositions.push({ x: 6000 + offset + 33, z: z + 150, s: 0.95, tint: treeTints[Math.abs(offset + z) % treeTints.length] });
-      treePositions.push({ x: 6000 + offset - 33, z: z - 150, s: 0.95, tint: treeTints[Math.abs(offset - z) % treeTints.length] });
+      treePositions.push({ x: 6000 + offset + 27, z: z + 150, s: 0.95, tint: treeTints[Math.abs(offset + z) % treeTints.length] });
+      treePositions.push({ x: 6000 + offset - 27, z: z - 150, s: 0.95, tint: treeTints[Math.abs(offset - z) % treeTints.length] });
     }
   }
 
@@ -1121,12 +1436,12 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   buildTowerBatch(towersC, bldgMatC, 0, true);
   buildTowerBatch(podiums, podiumMat, 0, false);
 
-  // Stepped setback upper tiers on skyscrapers (offset slightly above main roof)
+  // Stepped setback upper tiers on skyscrapers (sits cleanly on top of roof cap)
   if (setbacks.length > 0) {
     const sbInst = new THREE.InstancedMesh(unitBox, bldgMatA, setbacks.length);
     setbacks.forEach((b, i) => {
-      const baseTop = obstacles.find((o) => b.cx > o.minX && b.cx < o.maxX && b.cz > o.minZ && b.cz < o.maxZ)?.topY ?? b.h;
-      dummy.position.set(b.cx, baseTop - b.h / 2, b.cz);
+      const baseTop = b.baseY ?? 0;
+      dummy.position.set(b.cx, baseTop + b.h / 2, b.cz);
       dummy.rotation.set(0, 0, 0);
       dummy.scale.set(b.w, b.h, b.d);
       dummy.updateMatrix();
@@ -1157,8 +1472,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   if (penthouses.length > 0) {
     const phInst = new THREE.InstancedMesh(unitBox, podiumMat, penthouses.length);
     penthouses.forEach((p, i) => {
-      const host = allTowers.find((t) => Math.abs(p.cx - t.cx) <= t.w / 2 && Math.abs(p.cz - t.cz) <= t.d / 2);
-      const baseTop = host ? host.h + 4.4 : 0;
+      const baseTop = p.baseY ?? 0;
       dummy.position.set(p.cx, baseTop + p.h / 2, p.cz);
       dummy.rotation.set(0, 0, 0);
       dummy.scale.set(p.w, p.h, p.d);
@@ -1196,30 +1510,12 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     root.add(spireInst, beaconInst);
   }
 
-  // City targets spread across downtown plazas & high above skyscrapers
-  const cityTargetSpots: Array<[number, number, number, TargetEntity['kind']]> = [
-    [4950, 0, 120, 'crate'],
-    [5500, 0, -250, 'ground'],
-    [6000, 0, 260, 'fuel'],
-    [6500, 0, 0, 'radar'],
-    [7000, 0, -500, 'ground'],
-    [7500, 0, 500, 'fuel'],
-    [5500, 0, 1000, 'radar'],
-    [6500, 0, -1000, 'crate'],
-    [4500, 0, -1500, 'fuel'],
-    [7500, 0, -1500, 'radar'],
-    [6000, 92, 0, 'balloon'],
-    [5200, 145, -600, 'balloon'],
-    [6800, 160, 600, 'balloon'],
-    [7400, 150, -900, 'balloon'],
-    [4700, 125, 1100, 'balloon'],
-    [6200, 195, -1400, 'balloon'],
-  ];
-  for (const [tx, ty, tz, kind] of cityTargetSpots) addTarget(tx, ty, tz, kind, 'city');
+  // (City targets moved to Baseplate Island!)
 
   // =========================================================================
-  // 4. AIRPORT ZONE (0, 0, 6350) — International 6300×4300 Mega-Airport!
+  // 4. AIRPORT ISLAND (0, 0, 6350) — International 6300×4300 Mega-Airport
   // =========================================================================
+  addIslandBase(0, 6350, 6300, 4300, ZONE_SLAB_TOP, 0x71717a);
   const airTex = tex.concrete.clone();
   airTex.needsUpdate = true;
   airTex.repeat.set(180, 130);
@@ -1238,11 +1534,11 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     rw.rotation.y = Math.PI / 2;
   }
 
-  // Main apron taxiway + 3 north-south connector taxiways
-  const mainTaxi = addRoadSlab(0, 5300, 62, 4800, 0.125, tex.asphalt);
+  // Main apron taxiway + 3 north-south connector taxiways (3/4 width!)
+  const mainTaxi = addRoadSlab(0, 5300, TAXIWAY_MAIN_WIDTH, 4800, 0.125, tex.asphalt);
   mainTaxi.rotation.y = Math.PI / 2;
   for (const tx of [-1850, 0, 1850]) {
-    addRoadSlab(tx, 6200, 56, 2000, 0.12, tex.asphalt);
+    addRoadSlab(tx, 6200, TAXIWAY_SIDE_WIDTH, 2000, 0.12, tex.asphalt);
   }
 
   // Grand International Terminal Building & Glass Concourses
@@ -1286,7 +1582,15 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   rBar.position.y = 6.5;
   radarDish.add(rMast, rBar);
   root.add(towerShaft, towerCab, towerRoof, radarDish);
-  obstacles.push({ minX: 600, maxX: 640, minZ: 5000, maxZ: 5040, topY: 155 });
+  obstacles.push({ minX: 603, maxX: 637, minZ: 5003, maxZ: 5037, minY: 0, topY: 130 });
+  obstacles.push({
+    minX: 588, maxX: 652, minZ: 4988, maxZ: 5052, minY: 130, topY: 150,
+    shape: 'cylinder', cx: 620, cz: 5020, radius: 24, topRadius: 32,
+  });
+  obstacles.push({
+    minX: 584, maxX: 656, minZ: 4984, maxZ: 5056, minY: 150, topY: 154.25,
+    shape: 'cylinder', cx: 620, cz: 5020, radius: 36, topRadius: 36,
+  });
 
   // Cantilevered Sky-Helipad Platform attached beside the Main Control Tower
   const towerArm = new THREE.Mesh(new THREE.BoxGeometry(48, 3.6, 16), steelMat);
@@ -1296,7 +1600,11 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   towerStrut.rotation.z = 0.48;
   root.add(towerArm, towerStrut);
   addHelipad(684, 128, 5020, 24, true);
-  obstacles.push({ minX: 660, maxX: 708, minZ: 4996, maxZ: 5044, topY: 128.4 });
+  obstacles.push({ minX: 634, maxX: 682, minZ: 5012, maxZ: 5028, minY: 124.2, topY: 127.8 });
+  obstacles.push({
+    minX: 659, maxX: 709, minZ: 4995, maxZ: 5045, minY: 127.7, topY: 128.45,
+    shape: 'cylinder', cx: 684, cz: 5020, radius: 25, topRadius: 24,
+  });
 
   // Secondary West Cargo Control Tower
   const tower2Shaft = new THREE.Mesh(new THREE.BoxGeometry(26, 95, 26), termMat);
@@ -1306,7 +1614,15 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   const tower2Roof = new THREE.Mesh(new THREE.CylinderGeometry(28, 28, 4.0, 8), roofMat);
   tower2Roof.position.set(-1400, 112, 5020);
   root.add(tower2Shaft, tower2Cab, tower2Roof);
-  obstacles.push({ minX: -1415, maxX: -1385, minZ: 5005, maxZ: 5035, topY: 114 });
+  obstacles.push({ minX: -1413, maxX: -1387, minZ: 5007, maxZ: 5033, minY: 0, topY: 95 });
+  obstacles.push({
+    minX: -1424, maxX: -1376, minZ: 4996, maxZ: 5044, minY: 94, topY: 110,
+    shape: 'cylinder', cx: -1400, cz: 5020, radius: 18, topRadius: 24,
+  });
+  obstacles.push({
+    minX: -1428, maxX: -1372, minZ: 4992, maxZ: 5048, minY: 110, topY: 114,
+    shape: 'cylinder', cx: -1400, cz: 5020, radius: 28, topRadius: 28,
+  });
   addHelipad(-1400, 114, 5020, 22, false);
 
   // Airport Fire & Rescue Station (with rooftop helipad for Bell Rescue Chopper!)
@@ -1393,7 +1709,24 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     arch.castShadow = true;
     arch.receiveShadow = true;
     root.add(arch);
-    obstacles.push({ minX: x - 66, maxX: x + 66, minZ: z - 58, maxZ: z + 58, topY: 58 });
+    // 5 stepped slices closely matching the curved Quonset arch profile
+    const archSlices = [
+      [-58, -36, 36],
+      [-36, -16, 51],
+      [-16, 16, 58],
+      [16, 36, 51],
+      [36, 58, 36],
+    ];
+    for (const [dz0, dz1, sliceH] of archSlices) {
+      obstacles.push({
+        minX: x - 65,
+        maxX: x + 65,
+        minZ: z + dz0,
+        maxZ: z + dz1,
+        minY: 0,
+        topY: sliceH,
+      });
+    }
   };
   for (const hx of [-1150, -960, -770, -580]) addHangar(hx, 4980);
   for (const hx of [960, 1150, 1340, 1530]) addHangar(hx, 4980);
@@ -1412,7 +1745,19 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       dummy.scale.set(1, 1, 1);
       dummy.updateMatrix();
       fuelInst.setMatrixAt(fti++, dummy.matrix);
-      obstacles.push({ minX: fx - 16, maxX: fx + 16, minZ: fz - 16, maxZ: fz + 16, topY: 22 });
+      obstacles.push({
+        minX: fx - 16,
+        maxX: fx + 16,
+        minZ: fz - 16,
+        maxZ: fz + 16,
+        minY: 0,
+        topY: 22,
+        shape: 'cylinder',
+        cx: fx,
+        cz: fz,
+        radius: 16,
+        topRadius: 16,
+      });
     }
   }
   fuelInst.computeBoundingSphere();
@@ -1520,39 +1865,12 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     return { x: sx, y: 0, z: sz, yaw: def.yaw, defIndex };
   });
 
-  // Expansive Airport Bombing & Aerial Target Range (east end + overhead!)
-  const rangeSpots: Array<[number, number, number, TargetEntity['kind']]> = [
-    [1450, 0, 5900, 'ground'],
-    [1750, 0, 6250, 'fuel'],
-    [2050, 0, 5900, 'radar'],
-    [2350, 0, 6250, 'ground'],
-    [1550, 0, 6650, 'fuel'],
-    [1950, 0, 6650, 'ground'],
-    [2250, 0, 7050, 'radar'],
-    [2550, 0, 6650, 'fuel'],
-    [1600, 0, 7450, 'crate'],
-    [2000, 0, 7450, 'fuel'],
-    [2400, 0, 7450, 'ground'],
-    [-2100, 0, 7550, 'radar'],
-    [-1650, 0, 7650, 'fuel'],
-    [1200, 88, 6000, 'balloon'],
-    [1900, 110, 6350, 'balloon'],
-    [2400, 95, 6800, 'balloon'],
-    [600, 118, 6500, 'balloon'],
-    [-900, 102, 6500, 'balloon'],
-    [-1900, 96, 6100, 'balloon'],
-    [0, 140, 7300, 'balloon'],
-  ];
-  for (const [tx, ty, tz, kind] of rangeSpots) addTarget(tx, ty, tz, kind, 'airport');
-
-  // Airport stunt ramps
-  addRamp(0, 7350, 34, 52, 16.0, 'E');
-  addRamp(950, 5420, 28, 42, 11.5, 'S');
-  addRamp(-950, 5420, 28, 42, 11.5, 'S');
+  // (Airport targets and ramps moved to Baseplate Island!)
 
   // =========================================================================
-  // 5. DESERT ZONE (-6000, 0, 0) — Vast 4900×4900 Red Rock Canyon (25× area!)
+  // 5. DESERT ISLAND (-6000, 0, 0) — Vast 4900×4900 Red Rock Canyon
   // =========================================================================
+  addIslandBase(-6000, 0, 4900, 4900, ZONE_SLAB_TOP, 0xa85532);
   const desertTex = tex.desertSand.clone();
   desertTex.needsUpdate = true;
   desertTex.repeat.set(180, 180);
@@ -1565,8 +1883,8 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   desertSlab.frustumCulled = false;
   root.add(desertSlab);
 
-  // North-South Desert Canyon Highway crossing the valley
-  const desertRoad = addRoadSlab(-6000, 0, 46, 4800, 0.125, tex.asphalt, 0x7c2d12);
+  // North-South Desert Canyon Highway crossing the valley (3/4 width!)
+  const desertRoad = addRoadSlab(-6000, 0, DESERT_ROAD_WIDTH, 4800, 0.125, tex.asphalt, 0x7c2d12);
   void desertRoad;
 
   // 28 Colossal Red Rock Mesas & Buttes (all solid collision + grappleable cliffs!)
@@ -1604,11 +1922,17 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     m.receiveShadow = true;
     root.add(m);
     obstacles.push({
-      minX: mx - mr * 0.78,
-      maxX: mx + mr * 0.78,
-      minZ: mz - mr * 0.78,
-      maxZ: mz + mr * 0.78,
+      minX: mx - mr,
+      maxX: mx + mr,
+      minZ: mz - mr,
+      maxZ: mz + mr,
+      minY: 0,
       topY: mh,
+      shape: 'cylinder',
+      cx: mx,
+      cz: mz,
+      radius: mr,
+      topRadius: mr * 0.68,
     });
   }
 
@@ -1627,20 +1951,169 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     root.add(arch);
   }
 
-  // Desert jump ramps across the canyon flats
-  const desertRamps: Array<[number, number, number, number, number, RampDef['dir']]> = [
-    [-5200, 260, 28, 44, 13.5, 'W'],
-    [-5800, 420, 32, 48, 15.0, 'N'],
-    [-6300, -260, 28, 44, 12.5, 'E'],
-    [-7050, 180, 34, 52, 16.5, 'W'],
-    [-6000, 1050, 30, 46, 14.0, 'S'],
-    [-6000, -1050, 30, 46, 14.0, 'N'],
-    [-4650, -320, 26, 40, 12.0, 'W'],
-    [-7300, -1100, 32, 48, 15.0, 'E'],
-  ];
-  for (const [rx, rz, rw, rl, rh, dir] of desertRamps) addRamp(rx, rz, rw, rl, rh, dir);
+  // (Desert ramps & targets moved to Baseplate Island!)
 
-  // 420 Instanced Saguaro Cacti scattered across the vast valley
+  // Desert Village: adobe houses, central oasis well, bazaar stalls, palms & lanterns
+  const [vx, vz] = DESERT_VILLAGE_CENTER;
+  const plazaMat = new THREE.MeshStandardMaterial({ color: 0xd6b48a, roughness: 0.94 });
+  const adobePalette = [0xd99b66, 0xc98856, 0xe4b888, 0xb8764a, 0xd4a373];
+  const timberMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.88 });
+  const doorMat = new THREE.MeshStandardMaterial({ color: 0x3b2314, roughness: 0.82 });
+  const awningPalette = [0xdc2626, 0x0284c7, 0xf59e0b, 0x059669];
+  const palmLeafMat = new THREE.MeshStandardMaterial({ color: 0x3f7a2e, roughness: 0.85, side: THREE.DoubleSide });
+  const wellStoneMat = new THREE.MeshStandardMaterial({ color: 0x9ca3af, roughness: 0.86 });
+  const oasisWaterMat = new THREE.MeshPhysicalMaterial({ color: 0x0ea5e9, roughness: 0.12, metalness: 0.15, clearcoat: 1 });
+  const villageGlowMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+
+  // Village packed-sand plaza + dirt trail straight to the Desert Island highway
+  const vPlaza = new THREE.Mesh(new THREE.BoxGeometry(260, 0.14, 240), plazaMat);
+  vPlaza.position.set(vx, -0.09, vz);
+  vPlaza.receiveShadow = true;
+  root.add(vPlaza);
+  const vPath = new THREE.Mesh(new THREE.BoxGeometry(22, 0.12, 340), plazaMat);
+  vPath.position.set(vx, -0.1, vz - 180);
+  vPath.receiveShadow = true;
+  root.add(vPath);
+
+  // Central Oasis Well / Fountain (cylindrical hitbox)
+  const wellBase = new THREE.Mesh(new THREE.CylinderGeometry(16, 17.5, 2.2, 16), wellStoneMat);
+  wellBase.position.set(vx, 1.1, vz);
+  wellBase.receiveShadow = true;
+  const wellWater = new THREE.Mesh(new THREE.CylinderGeometry(13.5, 13.5, 0.4, 16), oasisWaterMat);
+  wellWater.position.set(vx, 2.15, vz);
+  const wellRim = new THREE.Mesh(new THREE.CylinderGeometry(17.5, 18.2, 1.0, 16), wellStoneMat);
+  wellRim.position.set(vx, 0.5, vz);
+  root.add(wellBase, wellWater, wellRim);
+  obstacles.push({
+    minX: vx - 17.5,
+    maxX: vx + 17.5,
+    minZ: vz - 17.5,
+    maxZ: vz + 17.5,
+    minY: 0,
+    topY: 2.3,
+    shape: 'cylinder',
+    cx: vx,
+    cz: vz,
+    radius: 17.5,
+    topRadius: 16,
+  });
+
+  // 10 Adobe Desert Houses ringing the village plaza (accurate solid hitboxes)
+  const villageHouses: Array<[number, number, number, number, number, number]> = [
+    [-86, -78, 34, 15, 24, 0],
+    [-26, -86, 28, 12, 22, 1],
+    [42, -84, 36, 18, 26, 2],
+    [92, -64, 26, 13, 28, 3],
+    [-98, -14, 28, 14, 32, 4],
+    [98, 4, 30, 16, 30, 0],
+    [-92, 58, 32, 13, 24, 2],
+    [-34, 82, 34, 17, 26, 1],
+    [34, 84, 28, 13, 22, 3],
+    [88, 72, 32, 15, 26, 4],
+  ];
+  for (let hi = 0; hi < villageHouses.length; hi++) {
+    const [ox, oz, w, h, d, pal] = villageHouses[hi];
+    const hx = vx + ox;
+    const hz = vz + oz;
+    const wallMat = new THREE.MeshStandardMaterial({ color: adobePalette[pal], roughness: 0.92 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
+    body.position.set(hx, h / 2, hz);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    // Slight rooftop parapet lip for authentic adobe silhouette
+    const parapet = new THREE.Mesh(new THREE.BoxGeometry(w + 1.4, 1.4, d + 1.4), wallMat);
+    parapet.position.set(hx, h + 0.7, hz);
+    // Wooden roof vigas (protruding log beams)
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(w + 3.2, 0.7, 1.0), timberMat);
+    beam.position.set(hx, h - 1.1, hz);
+    // Recessed door facing toward plaza center
+    const doorZ = oz < 0 ? hz + d / 2 + 0.15 : hz - d / 2 - 0.15;
+    const door = new THREE.Mesh(new THREE.BoxGeometry(4.2, 6.2, 0.4), doorMat);
+    door.position.set(hx, 3.1, doorZ);
+    root.add(body, parapet, beam, door);
+
+    // Warm desert lantern post outside alternating doorways
+    if (hi % 2 === 0) {
+      const lpX = hx + (w * 0.25);
+      const lpZ = oz < 0 ? hz + d / 2 + 4.5 : hz - d / 2 - 4.5;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.28, 7, 6), timberMat);
+      post.position.set(lpX, 3.5, lpZ);
+      const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.1, 0.9), villageGlowMat);
+      lamp.position.set(lpX, 7.2, lpZ);
+      root.add(post, lamp);
+    }
+
+    obstacles.push({
+      minX: hx - w / 2,
+      maxX: hx + w / 2,
+      minZ: hz - d / 2,
+      maxZ: hz + d / 2,
+      minY: 0,
+      topY: h + 1.4,
+    });
+  }
+
+  // 4 Colorful Bazaar Market Stalls around the central oasis well
+  const stallOffsets: Array<[number, number, number]> = [
+    [-44, -22, 0],
+    [44, -22, 1],
+    [-44, 28, 2],
+    [44, 28, 3],
+  ];
+  for (const [ox, oz, ci2] of stallOffsets) {
+    const sx = vx + ox;
+    const sz = vz + oz;
+    const awningMat = new THREE.MeshStandardMaterial({ color: awningPalette[ci2], roughness: 0.72 });
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(14, 0.6, 10), awningMat);
+    canopy.position.set(sx, 7.6, sz);
+    canopy.rotation.x = oz < 0 ? 0.14 : -0.14;
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(12, 2.2, 4.2), timberMat);
+    counter.position.set(sx, 1.1, sz);
+    root.add(canopy, counter);
+    for (const pxOff of [-6.2, 6.2]) {
+      for (const pzOff of [-4.2, 4.2]) {
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 7.6, 6), timberMat);
+        pole.position.set(sx + pxOff, 3.8, sz + pzOff);
+        root.add(pole);
+      }
+    }
+    obstacles.push({
+      minX: sx - 6.2,
+      maxX: sx + 6.2,
+      minZ: sz - 2.3,
+      maxZ: sz + 2.3,
+      minY: 0,
+      topY: 2.3,
+    });
+  }
+
+  // Oasis Date Palm Trees framing the well & village corners
+  const palmSpots: Array<[number, number]> = [
+    [-26, -26], [26, -26], [-26, 26], [26, 26],
+    [-116, -98], [118, -94], [-116, 98], [118, 96],
+    [0, -108], [0, 108],
+  ];
+  for (let pi = 0; pi < palmSpots.length; pi++) {
+    const [ox, oz] = palmSpots[pi];
+    const px = vx + ox;
+    const pz = vz + oz;
+    const pH = 14 + (pi % 3) * 3;
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.95, pH, 7), timberMat);
+    trunk.position.set(px, pH / 2, pz);
+    trunk.rotation.z = (pi % 2 === 0 ? 1 : -1) * 0.08;
+    root.add(trunk);
+    for (let f = 0; f < 6; f++) {
+      const a = (f / 6) * Math.PI * 2;
+      const frond = new THREE.Mesh(new THREE.ConeGeometry(1.9, 9.5, 5), palmLeafMat);
+      frond.position.set(px + Math.cos(a) * 3.8, pH - 0.2, pz + Math.sin(a) * 3.8);
+      frond.rotation.order = 'YXZ';
+      frond.rotation.y = -a + Math.PI / 2;
+      frond.rotation.x = Math.PI * 0.36;
+      root.add(frond);
+    }
+  }
+
+  // 420 Instanced Saguaro Cacti scattered across the vast valley (kept clear of Desert Village!)
   const cactusMat = new THREE.MeshStandardMaterial({ color: 0x3f6212, roughness: 0.85 });
   const cactusTrunkGeo = new THREE.CylinderGeometry(0.95, 1.25, 12, 7);
   const cactusCount = 420;
@@ -1650,6 +2123,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     const cx = -3700 - seeded(i * 3.1) * 4600;
     const cz = -2300 + seeded(i * 7.3) * 4600;
     if (Math.abs(cz) < 60 || Math.abs(cx + 6000) < 55) continue;
+    if (Math.abs(cx - vx) < 165 && Math.abs(cz - vz) < 165) continue;
     const s = 0.8 + seeded(i * 11.7) * 0.9;
     dummy.position.set(cx, 5.8 * s, cz);
     dummy.rotation.set(0, seeded(i) * Math.PI * 2, 0);
@@ -1665,29 +2139,54 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   cactusInst.frustumCulled = false;
   root.add(cactusInst);
 
-  // Desert Outpost Targets scattered across the canyon
-  const desertTargetSpots: Array<[number, number, number, TargetEntity['kind']]> = [
-    [-5400, 0, 260, 'fuel'],
-    [-5650, 0, -280, 'radar'],
-    [-6100, 0, 320, 'ground'],
-    [-6450, 0, -410, 'fuel'],
-    [-6950, 0, 240, 'ground'],
-    [-7250, 0, -340, 'crate'],
-    [-5850, 0, 1280, 'radar'],
-    [-6150, 0, -1350, 'fuel'],
-    [-4650, 0, 520, 'crate'],
-    [-7600, 0, 0, 'radar'],
-    [-6200, 96, 0, 'balloon'],
-    [-7050, 125, -450, 'balloon'],
-    [-5150, 108, 700, 'balloon'],
-    [-6850, 140, 950, 'balloon'],
-    [-5650, 118, -1100, 'balloon'],
-    [-7500, 155, -1050, 'balloon'],
-  ];
-  for (const [tx, ty, tz, kind] of desertTargetSpots) addTarget(tx, ty, tz, kind, 'desert');
+  // Determine whether a world coordinate sits over open ocean water (off all 5 islands & bridges)
+  const isWaterAt = (x: number, z: number): boolean => {
+    // Central hub island
+    if (x * x + z * z <= 425 * 425) return false;
+    // Baseplate Island
+    if (Math.abs(x) <= 2328 && z >= -8328 && z <= -3672) return false;
+    // Airport Island
+    if (Math.abs(x) <= 3178 && z >= 4172 && z <= 8528) return false;
+    // City Island
+    if (x >= 3522 && x <= 8478 && Math.abs(z) <= 2478) return false;
+    // Desert Island
+    if (x >= -8478 && x <= -3522 && Math.abs(z) <= 2478) return false;
+    // N-S / E-W expressway bridges (3/4 width + tiny curb margin)
+    const halfBridge = ROAD_WIDTH / 2 + 1.5;
+    if (Math.abs(x) <= halfBridge && Math.abs(z) <= 5900) return false;
+    if (Math.abs(z) <= halfBridge && Math.abs(x) <= 5900) return false;
+    // Perimeter ring highway bridge
+    const dist = Math.hypot(x, z);
+    if (Math.abs(dist - WORLD_RING_RADIUS) <= halfBridge) return false;
+    return true;
+  };
 
-  // Dynamic ground height check (ramps + flat ground)
+  // Directional ramp slope (dy/ds along vehicle heading (fx, fz)) for realistic ballistic liftoff
+  const rampSlopeAt = (x: number, z: number, fx: number, fz: number): number => {
+    let bestSlope = 0;
+    for (const r of ramps) {
+      const dx = x - r.x;
+      const dz = z - r.z;
+      if (Math.abs(dx) <= r.halfW && Math.abs(dz) <= r.halfL) {
+        let dirX = 0;
+        let dirZ = 0;
+        let len = r.halfW * 2;
+        if (r.dir === 'E') { dirX = 1; len = r.halfW * 2; }
+        else if (r.dir === 'W') { dirX = -1; len = r.halfW * 2; }
+        else if (r.dir === 'S') { dirZ = 1; len = r.halfL * 2; }
+        else if (r.dir === 'N') { dirZ = -1; len = r.halfL * 2; }
+        const grade = r.height / Math.max(1, len);
+        const align = fx * dirX + fz * dirZ;
+        const slope = align * grade;
+        if (Math.abs(slope) > Math.abs(bestSlope)) bestSlope = slope;
+      }
+    }
+    return bestSlope;
+  };
+
+  // Dynamic ground height check (ramps + islands/bridges + ocean floor)
   const groundHeightAt = (x: number, z: number): number => {
+    if (isWaterAt(x, z)) return WATER_LEVEL;
     let y = 0;
     for (const r of ramps) {
       const dx = x - r.x;
@@ -1719,8 +2218,11 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     obstacles,
     radarDish,
     groundHeightAt,
+    rampSlopeAt,
+    isWaterAt,
     getZoneAt,
     aircraftSpawns,
     skyMesh,
+    oceanMesh,
   };
 }

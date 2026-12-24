@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { AircraftDef, CarDef, CharacterDef, WeaponId } from './types';
+import { AircraftDef, BikeDef, BoatDef, CarDef, CharacterDef, WeaponId } from './types';
 
 export interface CharacterRig {
   root: THREE.Group;
@@ -33,6 +33,22 @@ export interface AircraftRig {
   mainRotor?: THREE.Object3D;
   mainRotorRear?: THREE.Object3D;
   tailRotor?: THREE.Object3D;
+}
+
+export interface BikeRig {
+  root: THREE.Group;
+  body: THREE.Group;
+  wheels: THREE.Group[];
+  frontForkPivot: THREE.Group;
+  flames: THREE.Mesh[];
+  brakeLights: THREE.Mesh[];
+}
+
+export interface BoatRig {
+  root: THREE.Group;
+  body: THREE.Group;
+  flames: THREE.Mesh[];
+  wakePoint: THREE.Vector3;
 }
 
 function matStd(color: number, roughness = 0.55, metalness = 0.1, emissive = 0, emissiveIntensity = 0) {
@@ -561,7 +577,212 @@ export function buildCarModel(def: CarDef): CarRig {
     if (isFront) frontPivots.push(pivot);
   }
 
+  // Scale cars 2x as big while keeping wheels flush at y = 0
+  root.scale.setScalar(2);
+
   return { root, body, wheels, frontPivots, flames, brakeLights };
+}
+
+export function buildBikeModel(def: BikeDef): BikeRig {
+  const root = new THREE.Group();
+  const body = new THREE.Group();
+  root.add(body);
+
+  const paint = matCarPaint(def.primary, 0.72, 0.22);
+  const dark = matStd(def.secondary, 0.45, 0.68);
+  const accent = matStd(def.accent, 0.28, 0.65, ['cyber', 'tron', 'rocket'].includes(def.style) ? def.accent : 0, ['cyber', 'tron', 'rocket'].includes(def.style) ? 0.8 : 0);
+  const rubber = matStd(0x14171c, 0.88, 0.08);
+  const rimMat = matStd(0xdbe3ee, 0.22, 0.92);
+  const glass = matGlass(0x0b1623, 0.74);
+  const headMat = matStd(0xffffff, 0.15, 0.1, 0xfff7ed, 2.2);
+  const tailMat = matStd(0xef4444, 0.2, 0.1, 0xef4444, 1.5);
+
+  const wheels: THREE.Group[] = [];
+  const flames: THREE.Mesh[] = [];
+  const brakeLights: THREE.Mesh[] = [];
+
+  const isDrag = def.style === 'drag';
+  const isTron = def.style === 'tron';
+  const isDirt = def.style === 'dirt';
+  const wheelR = isDirt ? 0.56 : isTron ? 0.68 : 0.48;
+  const tireW = isTron ? 0.42 : isDrag ? 0.36 : 0.24;
+  const frontZ = isDrag ? 1.55 : isTron ? 1.48 : 1.18;
+  const rearZ = isDrag ? -1.62 : isTron ? -1.48 : -1.18;
+
+  const makeWheel = (z: number, radius: number, width: number, isRear: boolean) => {
+    const spin = new THREE.Group();
+    const w = isRear && isDrag ? width * 1.35 : width;
+    const tire = new THREE.Mesh(new THREE.TorusGeometry(radius * 0.74, radius * 0.26, 10, 20), rubber);
+    tire.rotation.y = Math.PI / 2;
+    tire.castShadow = true;
+    const rim = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.6, radius * 0.6, w * 0.92, 14), isTron ? accent : rimMat);
+    rim.rotation.z = Math.PI / 2;
+    const spoke = addBox(spin, w + 0.04, radius * 1.12, 0.08, accent, 0, 0, 0);
+    spoke.castShadow = false;
+    spin.add(tire, rim);
+    spin.position.set(0, radius, z);
+    wheels.push(spin);
+    return spin;
+  };
+
+  // Rear wheel & swingarm
+  const rearWheel = makeWheel(rearZ, wheelR, tireW, true);
+  body.add(rearWheel);
+  addBox(body, 0.14, 0.18, Math.abs(rearZ) * 0.85, dark, -0.22, wheelR + 0.08, rearZ * 0.56);
+  addBox(body, 0.14, 0.18, Math.abs(rearZ) * 0.85, dark, 0.22, wheelR + 0.08, rearZ * 0.56);
+
+  // Front fork steering pivot + front wheel + handlebars
+  const frontForkPivot = new THREE.Group();
+  frontForkPivot.position.set(0, 0, frontZ * 0.78);
+  const frontWheel = makeWheel(frontZ * 0.22, wheelR, tireW, false);
+  frontForkPivot.add(frontWheel);
+  addBox(frontForkPivot, 0.09, 0.92, 0.09, rimMat, -0.2, wheelR + 0.42, frontZ * 0.08, -0.32);
+  addBox(frontForkPivot, 0.09, 0.92, 0.09, rimMat, 0.2, wheelR + 0.42, frontZ * 0.08, -0.32);
+  addBox(frontForkPivot, 1.05, 0.09, 0.09, dark, 0, wheelR + 0.86, -0.08);
+  addBox(frontForkPivot, 0.22, 0.1, 0.12, rubber, -0.48, wheelR + 0.86, -0.08);
+  addBox(frontForkPivot, 0.22, 0.1, 0.12, rubber, 0.48, wheelR + 0.86, -0.08);
+  const hl = addBox(frontForkPivot, 0.34, 0.22, 0.14, headMat, 0, wheelR + 0.65, frontZ * 0.26);
+  hl.castShadow = false;
+  body.add(frontForkPivot);
+
+  // Central engine block, chassis frame, fuel tank & seat
+  addBox(body, 0.56, 0.54, 1.08, dark, 0, wheelR + 0.28, -0.05);
+  if (isTron) {
+    // Sleek glowing lightcycle arch canopy fairing
+    addBox(body, 0.68, 0.62, 2.35, paint, 0, wheelR + 0.56, 0.05);
+    addBox(body, 0.72, 0.12, 2.45, accent, 0, wheelR + 0.68, 0.05);
+    addBox(body, 0.6, 0.38, 1.45, glass, 0, wheelR + 0.95, 0.25, 0.22);
+  } else {
+    // Tank + rider seat + rear tail cowl
+    addBox(body, 0.64, 0.44, 0.95, paint, 0, wheelR + 0.76, 0.32, 0.14);
+    addBox(body, 0.52, 0.2, 0.95, dark, 0, wheelR + 0.64, -0.46);
+    addBox(body, 0.46, 0.26, 0.68, paint, 0, wheelR + 0.78, -0.95, -0.2);
+    // Front sport fairing / windshield
+    if (!isDirt && def.style !== 'cruiser') {
+      addBox(body, 0.62, 0.42, 0.68, paint, 0, wheelR + 0.78, 0.86, 0.28);
+      addBox(body, 0.48, 0.36, 0.42, glass, 0, wheelR + 1.08, 0.82, -0.52);
+    } else if (def.style === 'cruiser') {
+      addBox(body, 0.22, 0.35, 0.55, accent, 0, wheelR + 0.85, -1.25, -0.3);
+    }
+    // Side stripe accent
+    addBox(body, 0.68, 0.1, 0.98, accent, 0, wheelR + 0.66, 0.28);
+  }
+
+  // Twin exhaust pipes & boost flames
+  for (const sx of [-0.34, 0.34]) {
+    const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.11, 1.25, 10), rimMat);
+    pipe.rotation.x = Math.PI / 2 - 0.16;
+    pipe.position.set(sx, wheelR + 0.28, -0.78);
+    body.add(pipe);
+
+    const flame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.14, 1.45, 8),
+      new THREE.MeshBasicMaterial({ color: isTron || def.style === 'cyber' ? 0x22d3ee : 0xf97316, transparent: true, opacity: 0.9 })
+    );
+    flame.rotation.x = -Math.PI / 2;
+    flame.position.set(sx, wheelR + 0.34, -1.95);
+    flame.visible = false;
+    body.add(flame);
+    flames.push(flame);
+  }
+
+  const tl = addBox(body, 0.34, 0.12, 0.08, tailMat, 0, wheelR + 0.78, rearZ - 0.06);
+  brakeLights.push(tl);
+
+  // Subtle scale up so bikes look crisp next to 2x cars & NPCs
+  root.scale.setScalar(1.45);
+
+  return { root, body, wheels, frontForkPivot, flames, brakeLights };
+}
+
+export function buildBoatModel(def: BoatDef): BoatRig {
+  const root = new THREE.Group();
+  const body = new THREE.Group();
+  root.add(body);
+
+  const hullMat = matCarPaint(def.primary, 0.55, 0.22);
+  const deckMat = matStd(def.secondary, 0.48, 0.38);
+  const accentMat = matStd(def.accent, 0.3, 0.65, def.topSpeedMph >= 1500 ? def.accent : 0, def.topSpeedMph >= 1500 ? 0.45 : 0);
+  const glass = matGlass(0x0c4a6e, 0.78);
+  const metal = matStd(0x94a3b8, 0.28, 0.86);
+  const flames: THREE.Mesh[] = [];
+
+  if (def.style === 'catamaran') {
+    // Wide twin-hull racing catamaran
+    for (const sx of [-2.4, 2.4]) {
+      addBox(body, 1.5, 1.45, 14.2, hullMat, sx, 0.6, 0);
+      const bow = new THREE.Mesh(new THREE.ConeGeometry(0.95, 4.2, 4), accentMat);
+      bow.rotation.x = Math.PI / 2;
+      bow.rotation.y = Math.PI / 4;
+      bow.scale.set(1.1, 1, 0.7);
+      bow.position.set(sx, 0.65, 9.0);
+      body.add(bow);
+    }
+    addBox(body, 4.4, 0.65, 9.8, deckMat, 0, 1.35, -0.5);
+    addBox(body, 3.2, 1.15, 4.8, glass, 0, 2.1, -0.2, 0.14);
+    addBox(body, 5.4, 0.18, 1.4, accentMat, 0, 2.45, -5.8);
+  } else if (def.style === 'hydrofoil') {
+    // Elevated hydrofoil craft on twin submerged wing struts
+    addBox(body, 3.2, 1.5, 12.6, hullMat, 0, 1.45, 0);
+    const bow = new THREE.Mesh(new THREE.ConeGeometry(1.85, 4.6, 6), hullMat);
+    bow.rotation.x = Math.PI / 2;
+    bow.scale.set(1.0, 0.48, 1.0);
+    bow.position.set(0, 1.5, 8.5);
+    body.add(bow);
+    addBox(body, 2.4, 1.05, 4.5, glass, 0, 2.55, 0.4, 0.16);
+    // Hydrofoil struts & underwater wing
+    addBox(body, 0.25, 1.8, 0.6, metal, -1.6, 0.2, 2.2);
+    addBox(body, 0.25, 1.8, 0.6, metal, 1.6, 0.2, 2.2);
+    addBox(body, 6.4, 0.18, 1.1, accentMat, 0, -0.55, 2.2);
+    addBox(body, 4.8, 0.18, 0.9, accentMat, 0, -0.55, -3.5);
+  } else {
+    // Monohull speedcraft / offshore / turbine superboat
+    const len = def.style === 'turbine' ? 16.2 : def.style === 'offshore' ? 14.8 : 12.6;
+    const wid = def.style === 'turbine' ? 4.4 : 3.8;
+    addBox(body, wid, 1.65, len, hullMat, 0, 0.72, 0);
+    const bow = new THREE.Mesh(new THREE.ConeGeometry(wid * 0.56, 5.2, 4), accentMat);
+    bow.rotation.x = Math.PI / 2;
+    bow.rotation.y = Math.PI / 4;
+    bow.scale.set(1.0, 1.0, 0.52);
+    bow.position.set(0, 0.85, len / 2 + 2.5);
+    body.add(bow);
+    addBox(body, wid * 0.82, 0.42, len * 0.88, deckMat, 0, 1.68, -0.2);
+    addBox(body, wid * 0.68, 1.12, 4.8, glass, 0, 2.35, -0.1, 0.22);
+    addBox(body, wid + 0.6, 0.16, 1.6, accentMat, 0, 2.05, -len * 0.35);
+    if (def.style === 'turbine') {
+      // Dorsal jet intake & tall fin
+      addBox(body, 1.6, 1.15, 5.4, deckMat, 0, 2.6, -4.0);
+      addBox(body, 0.22, 2.1, 3.2, accentMat, 0, 3.5, -5.6, -0.3);
+    }
+  }
+
+  // Twin/triple jet thruster nozzles & afterburner plumes
+  const nozzles = def.style === 'turbine' ? [-1.15, 0, 1.15] : def.style === 'catamaran' ? [-2.4, 2.4] : [-1.05, 1.05];
+  for (const nx of nozzles) {
+    const noz = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, 1.2, 12), metal);
+    noz.rotation.x = Math.PI / 2;
+    noz.position.set(nx, 1.15, -7.2);
+    body.add(noz);
+
+    const flame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.42, 4.4, 10),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 })
+    );
+    flame.rotation.x = -Math.PI / 2;
+    flame.position.set(nx, 1.15, -9.8);
+    flame.visible = false;
+    body.add(flame);
+    flames.push(flame);
+  }
+
+  // Port & starboard marine navigation lights
+  const navL = new THREE.Mesh(new THREE.SphereGeometry(0.28, 8, 8), new THREE.MeshBasicMaterial({ color: 0xef4444 }));
+  navL.position.set(-2.1, 2.1, 2.8);
+  const navR = new THREE.Mesh(new THREE.SphereGeometry(0.28, 8, 8), new THREE.MeshBasicMaterial({ color: 0x22c55e }));
+  navR.position.set(2.1, 2.1, 2.8);
+  body.add(navL, navR);
+
+  return { root, body, flames, wakePoint: new THREE.Vector3(0, 0.1, -8.2) };
 }
 
 export function buildAircraftModel(def: AircraftDef): AircraftRig {
