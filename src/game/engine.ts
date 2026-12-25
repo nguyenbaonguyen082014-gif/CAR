@@ -34,7 +34,7 @@ import {
   buildWeaponViewModel,
 } from './models';
 import { createProceduralTextures, ProceduralTextures } from './textures';
-import { HudSnapshot, PlayMode, PoliceUnitKind, ZoneId } from './types';
+import { HudSnapshot, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, ZoneId } from './types';
 import { AIRPORT_RUNWAY_ZS, CITY_WATER_FEATURES, ObstacleBox, TargetEntity, WorldHandles, buildWorld } from './world';
 
 const VEHICLE_GRAVITY = 9.81; // Real Earth gravity (1 unit = 1m)
@@ -108,13 +108,13 @@ interface BeamEffect {
   maxLife: number;
 }
 
-// Instanced traffic quartered to 4,500: half on City/Airport roads, half strictly on the Ring circle highway
-const NPC_CAR_COUNT = 4500;
-const NPC_CAR_CITY_COUNT = 1575;
-const NPC_CAR_AIRPORT_COUNT = 675;
-const NPC_PED_COUNT = 26000;
-const NPC_PED_CITY_COUNT = 18150;
-const NPC_PED_DESERT_COUNT = 50;
+// Instanced traffic halved to 2,250: half on City/Airport roads, half strictly on the Ring circle highway
+const NPC_CAR_COUNT = 2250;
+const NPC_CAR_CITY_COUNT = 788;
+const NPC_CAR_AIRPORT_COUNT = 337;
+const NPC_PED_COUNT = 13000;
+const NPC_PED_CITY_COUNT = 9075;
+const NPC_PED_DESERT_COUNT = 25;
 const CAR_ID_BASE = 100000;
 const PED_ID_BASE = 200000;
 const NPC_CAR_RADIUS = 5.6; // 2x original 2.8
@@ -370,6 +370,31 @@ export class GameEngine {
   }> = [];
   private nextPoliceId = 1;
 
+  // Multiplayer state & visuals
+  private remotePlayers: RemotePlayerView[] = [];
+  private remoteEntries = new Map<
+    string,
+    {
+      root: THREE.Group;
+      charRig: CharacterRig;
+      propMesh: THREE.Group | null;
+      propKind: PropDisguiseKind | null;
+      tagSprite: THREE.Sprite;
+      tagKey: string;
+      targetPos: THREE.Vector3;
+      targetYaw: number;
+      color: string;
+    }
+  >();
+  private onRemoteHit: ((targetId: string, damage: number, weapon: string) => void) | null = null;
+  private weaponLock: number | null = null;
+  private myRole: 'fighter' | 'hunter' | 'prop' = 'fighter';
+  private myPropDisguise: PropDisguiseKind | null = null;
+  private localPropMesh: THREE.Group | null = null;
+  private localPropKind: PropDisguiseKind | null = null;
+  private stormMesh: THREE.Mesh | null = null;
+  private stormState = { active: false, x: 0, z: 0, radius: 9000 };
+
   // Shared geometries for FX
   private sphereGeo = new THREE.SphereGeometry(1, 10, 8);
   private boxGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -441,7 +466,7 @@ export class GameEngine {
       62,
       (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
       0.8,
-      24000
+      36000
     );
     // Attach camera to scene so the 1st-person weapon viewmodel renders as a child of the camera
     this.fpWeaponGroup.position.set(0.48, -0.36, -1.26);
@@ -844,6 +869,14 @@ export class GameEngine {
     } else if (x < -3400 && Math.abs(z) < 2600) {
       const dVillage = Math.hypot(x - DESERT_VILLAGE_CENTER[0], z - DESERT_VILLAGE_CENTER[1]);
       label = dVillage < 210 ? 'Desert Island — Desert Village' : 'Desert Island — Red Rock Canyon';
+    } else if (x <= -4500 && z <= -4500) {
+      label = 'Glacier Island — Arctic Peaks';
+    } else if (x >= 4500 && z <= -4500) {
+      label = 'Volcano Island — Magma Caldera';
+    } else if (x <= -4500 && z >= 4500) {
+      label = 'Jungle Island — Lost Temple';
+    } else if (x >= 4500 && z >= 4500) {
+      label = 'Cyber Island — Neon Grid';
     } else {
       label = 'Freeway Bridge';
     }
@@ -1239,7 +1272,8 @@ export class GameEngine {
   }
 
   public equipWeapon(slot: number) {
-    const clamped = Math.max(1, Math.min(9, slot));
+    const requested = Math.max(1, Math.min(9, slot));
+    const clamped = this.weaponLock !== null ? this.weaponLock : requested;
     this.activeWeaponSlot = clamped;
     const def = WEAPONS[clamped - 1];
     if (this.currentWeaponMesh) {
@@ -1696,6 +1730,10 @@ export class GameEngine {
   }
 
   private handleKeyDown(e: KeyboardEvent) {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      return;
+    }
     const code = e.code;
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) {
       e.preventDefault();
@@ -2111,6 +2149,26 @@ export class GameEngine {
       }
     }
 
+    let hitRemoteId: string | null = null;
+    for (const rp of this.remotePlayers) {
+      if (!rp.alive) continue;
+      const tx = rp.x - origin.x;
+      const ty = rp.y + 2.1 - origin.y;
+      const tz = rp.z - origin.z;
+      const proj = tx * dir.x + ty * dir.y + tz * dir.z;
+      if (proj < 0 || proj > hitDist) continue;
+      const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
+      const rad = rp.mode === 'foot' ? 3.2 : 5.4;
+      if (perpSq <= rad * rad) {
+        hitDist = proj;
+        hitRemoteId = rp.id;
+        hitPoliceIdx = -1;
+        hitTarget = null;
+        hitCarIdx = -1;
+        hitPedIdx = -1;
+      }
+    }
+
     const end = _v2.copy(origin).addScaledVector(dir, hitDist);
     const beamMesh = new THREE.Mesh(
       this.cylGeo,
@@ -2123,7 +2181,11 @@ export class GameEngine {
     this.scene.add(beamMesh);
     this.beams.push({ mesh: beamMesh, life: 0.14, maxLife: 0.14 });
 
-    if (hitPoliceIdx >= 0) {
+    if (hitRemoteId) {
+      this.hitMarkerTimer = 0.25;
+      this.onRemoteHit?.(hitRemoteId, damage, WEAPONS[this.activeWeaponSlot - 1]?.name ?? 'Weapon');
+      this.spawnBurst(end, color, 12, 12);
+    } else if (hitPoliceIdx >= 0) {
       this.damagePoliceUnit(hitPoliceIdx, damage);
       this.spawnBurst(end, color, 12, 12);
     } else if (hitKind === 'target' && hitTarget) {
@@ -2560,6 +2622,15 @@ export class GameEngine {
         this.damagePoliceUnit(i, damage);
       }
     }
+    for (const rp of this.remotePlayers) {
+      if (!rp.alive) continue;
+      const dist = Math.hypot(rp.x - pos.x, rp.y - pos.y, rp.z - pos.z);
+      if (dist <= radius + 4.0) {
+        const falloff = Math.max(0.25, 1 - dist / (radius + 4.0));
+        this.hitMarkerTimer = 0.25;
+        this.onRemoteHit?.(rp.id, Math.round(damage * falloff), 'Explosion');
+      }
+    }
   }
 
   private spawnBurst(pos: THREE.Vector3, color: number, count: number, speed: number) {
@@ -2913,7 +2984,7 @@ export class GameEngine {
         const dist = 140 + Math.random() * 140;
         const tx = THREE.MathUtils.clamp(ap.x + Math.cos(ang) * dist, -WORLD_BOUND + 120, WORLD_BOUND - 120);
         const tz = THREE.MathUtils.clamp(ap.z + Math.sin(ang) * dist, -WORLD_BOUND + 120, WORLD_BOUND - 120);
-        if (this.world.isWaterAt(tx, tz)) {
+        if (!this.world.isIslandLandAt(tx, tz)) {
           sx = tx;
           sz = tz;
           sy = WATER_LEVEL;
@@ -3120,9 +3191,10 @@ export class GameEngine {
         if (horizDist > 26) {
           const nx = pu.pos.x + Math.sin(pu.yaw) * speed * dt;
           const nz = pu.pos.z + Math.cos(pu.yaw) * speed * dt;
-          if (this.world.isWaterAt(nx, nz)) {
+          if (!this.world.isIslandLandAt(nx, nz)) {
             pu.pos.x = nx;
             pu.pos.z = nz;
+            this.resolveObstacles(pu.pos, 3.8);
           }
         }
         pu.pos.y = WATER_LEVEL + Math.sin(this.elapsed * 2.5 + pu.id) * 0.35;
@@ -3389,14 +3461,14 @@ export class GameEngine {
       idx++;
     };
 
-    // 1,575 NPC cars on CITY ISLAND (quartered from 6,300; 9 N-S + 9 E-W avenues × 4 lanes)
+    // 788 NPC cars on CITY ISLAND (halved from 1,575; 9 N-S + 9 E-W avenues × 4 lanes)
     for (let ai = 0; ai < 9; ai++) {
       const off = -2000 + ai * 500;
       // N-S avenue (axis = 1, x fixed)
       for (let lane = 0; lane < 4; lane++) {
         const dir: 1 | -1 = lane < 2 ? 1 : -1;
         const laneOff = lane === 0 ? halfLaneInner : lane === 1 ? halfLaneOuter : lane === 2 ? -halfLaneInner : -halfLaneOuter;
-        const perLane = 22;
+        const perLane = 11;
         for (let k = 0; k < perLane && idx < NPC_CAR_CITY_COUNT; k++) {
           const jitter = ((k * 37 + ai * 13 + lane * 19) % 100) * 0.002;
           const r = ((k / perLane) + jitter) % 1;
@@ -3408,7 +3480,7 @@ export class GameEngine {
       for (let lane = 0; lane < 4; lane++) {
         const dir: 1 | -1 = lane < 2 ? 1 : -1;
         const laneOff = lane === 0 ? halfLaneInner : lane === 1 ? halfLaneOuter : lane === 2 ? -halfLaneInner : -halfLaneOuter;
-        const perLane = 22;
+        const perLane = 11;
         for (let k = 0; k < perLane && idx < NPC_CAR_CITY_COUNT; k++) {
           const jitter = ((k * 29 + ai * 17 + lane * 11) % 100) * 0.002;
           const r = ((k / perLane) + jitter) % 1;
@@ -3418,13 +3490,13 @@ export class GameEngine {
       }
     }
 
-    // 675 NPC cars on AIRPORT ISLAND — strictly inside drawn asphalt taxiways (4 lanes each)
+    // 337 NPC cars on AIRPORT ISLAND — strictly inside drawn asphalt taxiways (4 lanes each)
     const airportTargetEnd = idx + NPC_CAR_AIRPORT_COUNT;
     const mainTaxiLanes = [
-      { off: 7.2, dir: 1 as const, count: 73 },
-      { off: 15.8, dir: 1 as const, count: 73 },
-      { off: -7.2, dir: -1 as const, count: 73 },
-      { off: -15.8, dir: -1 as const, count: 72 },
+      { off: 7.2, dir: 1 as const, count: 37 },
+      { off: 15.8, dir: 1 as const, count: 37 },
+      { off: -7.2, dir: -1 as const, count: 36 },
+      { off: -15.8, dir: -1 as const, count: 36 },
     ];
     for (let li = 0; li < mainTaxiLanes.length && idx < airportTargetEnd; li++) {
       const lane = mainTaxiLanes[li];
@@ -3445,7 +3517,7 @@ export class GameEngine {
       for (let li = 0; li < sideTaxiOffsets.length && idx < airportTargetEnd; li++) {
         const lane = sideTaxiOffsets[li];
         const fx = tx + lane.off;
-        const perLane = 32;
+        const perLane = 16;
         for (let k = 0; k < perLane && idx < airportTargetEnd; k++) {
           const r = ((k / perLane) + ((k * 23 + ti * 13 + li * 11) % 100) * 0.002) % 1;
           registerCar(1, fx, 5230, 7170, lane.dir, r, 20 + ((k + ti * 3 + li * 5) % 21));
@@ -3525,8 +3597,8 @@ export class GameEngine {
       idx++;
     };
 
-    // 18,150 Pedestrians spread EVENLY across the entire 10×10 City Island grid
-    const gridSide = 135; // 135 × 135 = 18,225 uniform cells covering [3750..8250] × [-2250..2250]
+    // 9,075 Pedestrians spread EVENLY across the entire 10×10 City Island grid (halved from 18,150)
+    const gridSide = 96; // 96 × 96 = 9,216 uniform cells covering [3750..8250] × [-2250..2250]
     const cellW = 4500 / gridSide;
     const cellD = 4500 / gridSide;
     const probe = new THREE.Vector3();
@@ -3638,13 +3710,13 @@ export class GameEngine {
       let az: number;
       let axis: 0 | 1;
       let span: number;
-      if (i < 3000) {
+      if (i < 1500) {
         // Open apron promenade between main taxiway (z=5300) and runway 1 (z=5900)
         ax = -2150 + ((i * 83) % 4300);
         az = 5345 + ((i * 41) % 490);
         axis = i % 2 === 0 ? 0 : 1;
         span = 36 + (i % 34);
-      } else if (i < 4800) {
+      } else if (i < 2400) {
         // North concourse side strips between terminal & main taxiway
         ax = -2200 + ((i * 113) % 4400);
         az = 5100 + ((i * 37) % 160);
@@ -4141,6 +4213,9 @@ export class GameEngine {
 
     // Wanted system & police pursuit AI (cars, boats, helicopters & fighter jets!)
     this.updatePolice(dt, ap);
+
+    // Sync multiplayer remote players, Prop Hunt disguise & Battle Royale storm wall
+    this.updateMultiplayerVisuals(dt);
 
     // Move directional sun shadow frustum smoothly around player
     this.sunLight.position.set(ap.x + 110, Math.max(160, ap.y + 150), ap.z + 90);
@@ -4956,9 +5031,11 @@ export class GameEngine {
     for (let s = 0; s < steps; s++) {
       const nx = THREE.MathUtils.clamp(st.pos.x + fx * worldSpeed * subDt, -WORLD_BOUND, WORLD_BOUND);
       const nz = THREE.MathUtils.clamp(st.pos.z + fz * worldSpeed * subDt, -WORLD_BOUND, WORLD_BOUND);
-      if (this.world.isWaterAt(nx, nz)) {
+      if (!this.world.isIslandLandAt(nx, nz)) {
         st.pos.x = nx;
         st.pos.z = nz;
+        // Let boats pass cleanly underneath elevated bridges, colliding only with concrete piers
+        this.resolveObstacles(st.pos, 3.8);
       } else {
         // Bounce softly off island shoreline cliffs
         st.speedMph *= -0.25;
@@ -5860,6 +5937,26 @@ export class GameEngine {
         }
       }
 
+      // Player projectile collision against remote multiplayer players
+      if (!p.enemy && !explode && p.life > 0 && this.remotePlayers.length > 0) {
+        for (const rp of this.remotePlayers) {
+          if (!rp.alive) continue;
+          const r = rp.mode === 'foot' ? 3.2 : 5.4;
+          const dist = Math.hypot(p.mesh.position.x - rp.x, p.mesh.position.y - (rp.y + 2.0), p.mesh.position.z - rp.z);
+          if (dist <= r + p.radius + 0.6) {
+            if (p.kind === 'bomb' || p.kind === 'rpg' || p.kind === 'missile' || p.kind === 'grenade' || p.kind === 'napalm' || p.kind === 'rocket' || p.kind === 'cluster') {
+              explode = true;
+            } else {
+              this.hitMarkerTimer = 0.25;
+              this.onRemoteHit?.(rp.id, p.damage, WEAPONS[this.activeWeaponSlot - 1]?.name ?? 'Weapon');
+              this.spawnBurst(p.mesh.position, p.color, 6, 9);
+              p.life = 0;
+            }
+            break;
+          }
+        }
+      }
+
       // Player projectile collision against Police units
       if (!p.enemy && !explode && p.life > 0 && this.policeUnits.length > 0) {
         for (let ui = this.policeUnits.length - 1; ui >= 0; ui--) {
@@ -6153,6 +6250,255 @@ export class GameEngine {
       this.frameId = requestAnimationFrame(this.tick);
     }
   };
+
+  public setOnRemoteHit(cb: (targetId: string, damage: number, weapon: string) => void) {
+    this.onRemoteHit = cb;
+  }
+
+  public setWeaponLock(slot: number | null) {
+    this.weaponLock = slot;
+    if (slot !== null && this.activeWeaponSlot !== slot) {
+      this.equipWeapon(slot);
+    }
+  }
+
+  public getPlayerSyncState() {
+    const p = this.getActivePosition();
+    return {
+      x: Number(p.x.toFixed(2)),
+      y: Number(p.y.toFixed(2)),
+      z: Number(p.z.toFixed(2)),
+      yaw: Number((this.mode === 'foot' ? this.playerYaw : this.camYaw + Math.PI).toFixed(3)),
+      pitch: Number(this.camPitch.toFixed(3)),
+      mode: this.mode,
+    };
+  }
+
+  public applyExternalDamage(amount: number, cause: string) {
+    if (!this.started || this.dead) return;
+    this.applyPlayerDamage(amount, cause);
+  }
+
+  public setMultiplayerHealth(hp: number, maxHp = 100) {
+    this.maxHp = maxHp;
+    this.hp = Math.max(0, Math.min(maxHp, hp));
+  }
+
+  public setRemotePlayers(
+    players: RemotePlayerView[],
+    storm: { active: boolean; x: number; z: number; radius: number },
+    myRole: 'fighter' | 'hunter' | 'prop',
+    myPropDisguise: PropDisguiseKind | null
+  ) {
+    this.remotePlayers = players;
+    this.stormState = storm;
+    this.myRole = myRole;
+    this.myPropDisguise = myPropDisguise;
+
+    // Remove departed players
+    const aliveIds = new Set(players.map((p) => p.id));
+    for (const [id, entry] of this.remoteEntries.entries()) {
+      if (!aliveIds.has(id)) {
+        this.scene.remove(entry.root);
+        (entry.tagSprite.material as THREE.SpriteMaterial).map?.dispose();
+        entry.tagSprite.material.dispose();
+        this.remoteEntries.delete(id);
+      }
+    }
+
+    // Create/update entries
+    for (const rp of players) {
+      let entry = this.remoteEntries.get(rp.id);
+      if (!entry) {
+        const root = new THREE.Group();
+        const charIdx = Math.abs(rp.username.split('').reduce((a, c) => a + c.charCodeAt(0), 0)) % CHARACTERS.length;
+        const charRig = buildCharacterModel(CHARACTERS[charIdx]);
+        root.add(charRig.root);
+        const tagKey = `${rp.username}|${rp.hp}|${rp.role}`;
+        const tagSprite = this.makeNameTagSprite(rp.username, rp.hp, rp.role === 'prop' ? '#a855f7' : rp.color);
+        tagSprite.position.set(0, 5.2, 0);
+        root.add(tagSprite);
+        root.position.set(rp.x, rp.y, rp.z);
+        this.scene.add(root);
+        entry = {
+          root,
+          charRig,
+          propMesh: null,
+          propKind: null,
+          tagSprite,
+          tagKey,
+          targetPos: new THREE.Vector3(rp.x, rp.y, rp.z),
+          targetYaw: rp.yaw,
+          color: rp.color,
+        };
+        this.remoteEntries.set(rp.id, entry);
+      }
+      entry.targetPos.set(rp.x, rp.y, rp.z);
+      entry.targetYaw = rp.yaw;
+      entry.root.visible = rp.alive;
+
+      const isProp = rp.role === 'prop';
+      entry.charRig.root.visible = !isProp;
+      entry.tagSprite.visible = !isProp; // Disguised props hide their floating nametag!
+      if (isProp) {
+        if (entry.propKind !== rp.propKind || !entry.propMesh) {
+          if (entry.propMesh) entry.root.remove(entry.propMesh);
+          entry.propMesh = this.buildPropDisguiseMesh(rp.propKind);
+          entry.propKind = rp.propKind;
+          entry.root.add(entry.propMesh);
+        }
+        entry.propMesh.visible = true;
+      } else if (entry.propMesh) {
+        entry.propMesh.visible = false;
+      }
+
+      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}`;
+      if (!isProp && nextTagKey !== entry.tagKey) {
+        entry.tagKey = nextTagKey;
+        const nextSprite = this.makeNameTagSprite(rp.username, Math.round(rp.hp), rp.color);
+        (entry.tagSprite.material as THREE.SpriteMaterial).map?.dispose();
+        (entry.tagSprite.material as THREE.SpriteMaterial).map = (nextSprite.material as THREE.SpriteMaterial).map;
+        entry.tagSprite.material.needsUpdate = true;
+        nextSprite.material.dispose();
+      }
+    }
+  }
+
+  private buildPropDisguiseMesh(kind: PropDisguiseKind): THREE.Group {
+    const g = new THREE.Group();
+    if (kind === 'crate') {
+      const m = new THREE.Mesh(
+        new THREE.BoxGeometry(2.6, 2.6, 2.6),
+        new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.85 })
+      );
+      m.position.y = 1.3;
+      g.add(m);
+    } else if (kind === 'barrel') {
+      const m = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.1, 1.1, 2.9, 12),
+        new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.4 })
+      );
+      m.position.y = 1.45;
+      g.add(m);
+    } else if (kind === 'rock') {
+      const m = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(1.8, 0),
+        new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.92 })
+      );
+      m.position.y = 1.4;
+      g.add(m);
+    } else if (kind === 'tree') {
+      const trunk = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.45, 0.65, 3.0, 8),
+        new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9 })
+      );
+      trunk.position.y = 1.5;
+      g.add(trunk);
+      const top = new THREE.Mesh(
+        new THREE.ConeGeometry(2.2, 4.4, 8),
+        new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.85 })
+      );
+      top.position.y = 4.5;
+      g.add(top);
+    } else if (kind === 'cone') {
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(0.95, 2.2, 10),
+        new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.55 })
+      );
+      cone.position.y = 1.1;
+      g.add(cone);
+    } else {
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(2.6, 1.3, 4.8),
+        new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.35, metalness: 0.5 })
+      );
+      body.position.y = 0.85;
+      g.add(body);
+      const cab = new THREE.Mesh(
+        new THREE.BoxGeometry(2.2, 1.0, 2.2),
+        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.25, metalness: 0.4 })
+      );
+      cab.position.set(0, 1.85, -0.3);
+      g.add(cab);
+    }
+    return g;
+  }
+
+  private makeNameTagSprite(username: string, hp: number, color: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 72;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = 'rgba(10, 15, 24, 0.82)';
+      ctx.fillRect(10, 6, 236, 56);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(10, 6, 236, 56);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(username, 128, 36);
+      const pct = Math.max(0, Math.min(1, hp / 100));
+      ctx.fillStyle = 'rgba(255,255,255,0.2)';
+      ctx.fillRect(28, 46, 200, 8);
+      ctx.fillStyle = pct > 0.5 ? '#22c55e' : pct > 0.25 ? '#f59e0b' : '#ef4444';
+      ctx.fillRect(28, 46, 200 * pct, 8);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+    const sp = new THREE.Sprite(mat);
+    sp.scale.set(6.5, 1.85, 1);
+    return sp;
+  }
+
+  private updateMultiplayerVisuals(dt: number) {
+    const alpha = Math.min(1, dt * 14);
+    for (const entry of this.remoteEntries.values()) {
+      entry.root.position.lerp(entry.targetPos, alpha);
+      entry.root.rotation.y = entry.targetYaw;
+    }
+
+    // Own local Prop Hunt disguise when playing as a Prop
+    const showLocalProp = this.myRole === 'prop' && this.myPropDisguise !== null && this.mode === 'foot' && !this.dead;
+    if (showLocalProp && this.myPropDisguise) {
+      if (this.localPropKind !== this.myPropDisguise || !this.localPropMesh) {
+        if (this.localPropMesh) this.scene.remove(this.localPropMesh);
+        this.localPropMesh = this.buildPropDisguiseMesh(this.myPropDisguise);
+        this.localPropKind = this.myPropDisguise;
+        this.scene.add(this.localPropMesh);
+      }
+      this.localPropMesh.visible = true;
+      this.localPropMesh.position.copy(this.playerPos);
+      this.localPropMesh.rotation.y = this.playerYaw;
+      this.playerRig.root.visible = false;
+    } else if (this.localPropMesh && this.localPropMesh.visible) {
+      this.localPropMesh.visible = false;
+      this.playerRig.root.visible = this.mode === 'foot' && !this.firstPerson && !this.dead;
+    }
+
+    // Battle Royale storm cylinder
+    if (this.stormState.active) {
+      if (!this.stormMesh) {
+        const geo = new THREE.CylinderGeometry(1, 1, 1600, 48, 1, true);
+        const mat = new THREE.MeshBasicMaterial({
+          color: 0xa855f7,
+          transparent: true,
+          opacity: 0.24,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        this.stormMesh = new THREE.Mesh(geo, mat);
+        this.scene.add(this.stormMesh);
+      }
+      this.stormMesh.visible = true;
+      this.stormMesh.position.set(this.stormState.x, 420, this.stormState.z);
+      this.stormMesh.scale.set(Math.max(10, this.stormState.radius), 1, Math.max(10, this.stormState.radius));
+    } else if (this.stormMesh) {
+      this.stormMesh.visible = false;
+    }
+  }
 
   public dispose() {
     this.disposed = true;

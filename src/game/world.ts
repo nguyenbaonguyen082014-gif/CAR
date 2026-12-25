@@ -60,6 +60,7 @@ export interface WorldHandles {
   groundHeightAt: (x: number, z: number) => number;
   rampSlopeAt: (x: number, z: number, fx: number, fz: number) => number;
   isWaterAt: (x: number, z: number) => boolean;
+  isIslandLandAt: (x: number, z: number) => boolean;
   getZoneAt: (x: number, z: number) => ZoneId;
   aircraftSpawns: Array<{ x: number; y: number; z: number; yaw: number; defIndex: number }>;
   skyMesh: THREE.Mesh;
@@ -108,7 +109,7 @@ export const AIRPORT_RUNWAY_ZS = [5900, 6250, 6650, 7050];
 
 // Exact City Island fountain & park pond basins that pedestrians and benches must stay out of
 export const CITY_WATER_FEATURES: ReadonlyArray<{ x: number; z: number; r: number }> = [
-  { x: 6000, z: 0, r: 80 }, // Grand Central Fountain
+  { x: 6210, z: 0, r: 80 }, // Grand Central Fountain (shifted clear of r=6000 ring freeway!)
   { x: 6250, z: -250, r: 90 }, // Central Park Pond
   { x: 4250, z: 1750, r: 90 }, // Southwest Park Pond
 ];
@@ -125,6 +126,12 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   const ramps: RampDef[] = [];
   const obstacles: ObstacleBox[] = [];
   let nextTargetId = 1;
+
+  // Keep the 360° Perimeter Ring Freeway completely clear of buildings, props, trees & cliffs
+  const RING_CLEAR_HALF = ROAD_WIDTH / 2 + 28;
+  const overlapsRingRoad = (cx: number, cz: number, pad = 0): boolean => {
+    return Math.abs(Math.hypot(cx, cz) - WORLD_RING_RADIUS) < RING_CLEAR_HALF + pad;
+  };
 
   // Vast Ocean water plane covering the entire archipelago world
   const oceanTex = tex.ocean.clone();
@@ -519,6 +526,20 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
     pierInst.setMatrixAt(i, dummy.matrix);
+    // Accurate pillar hitbox underneath elevated bridges so boats glide cleanly between piers!
+    obstacles.push({
+      minX: px - 3.6,
+      maxX: px + 3.6,
+      minZ: pz - 3.6,
+      maxZ: pz + 3.6,
+      minY: WATER_LEVEL - 4,
+      topY: 0,
+      shape: 'cylinder',
+      cx: px,
+      cz: pz,
+      radius: 3.6,
+      topRadius: 2.8,
+    });
   });
   pierInst.computeBoundingSphere();
   pierInst.frustumCulled = false;
@@ -746,6 +767,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       const bw = 42 + seeded(idx * 3) * 48;
       const bd = 42 + seeded(idx * 5) * 48;
       const bh = 22 + seeded(idx * 7) * 95;
+      if (overlapsRingRoad(bx, bz, Math.hypot(bw, bd) * 0.5 + 10)) continue;
       bpBlocks.push([bx, bz, bw, bh, bd, bpBlockColors[idx % bpBlockColors.length]]);
     }
   }
@@ -1082,23 +1104,24 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
         if ((bi === 4 || bi === 5) && (bj === 4 || bj === 5)) {
           addParkLawn(blockX, blockZ, 444, 444, bi === 4 && bj === 4 ? 'fountain' : bi === 5 && bj === 5 ? 'gazebo' : bi === 4 && bj === 5 ? 'flowers' : 'pond');
           if (bi === 4 && bj === 4) {
+            const fx = 6210;
             const basin = new THREE.Mesh(new THREE.CylinderGeometry(72, 76, 2.6, 32), roofMat);
-            basin.position.set(6000, 1.3, 0);
+            basin.position.set(fx, 1.3, 0);
             const water = new THREE.Mesh(
               new THREE.CylinderGeometry(66, 66, 0.35, 32),
               new THREE.MeshPhysicalMaterial({ color: 0x06b6d4, roughness: 0.1, metalness: 0.15, clearcoat: 1 })
             );
-            water.position.set(6000, 2.65, 0);
+            water.position.set(fx, 2.65, 0);
             root.add(basin, water);
             obstacles.push({
-              minX: 6000 - 76,
-              maxX: 6000 + 76,
+              minX: fx - 76,
+              maxX: fx + 76,
               minZ: -76,
               maxZ: 76,
               minY: 0,
               topY: 2.75,
               shape: 'cylinder',
-              cx: 6000,
+              cx: fx,
               cz: 0,
               radius: 76,
               topRadius: 72,
@@ -1150,6 +1173,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
         const cz = blockZ + oz;
         const w = Math.round(baseW * (0.82 + s * 0.24));
         const d = Math.round(baseD * (0.82 + s2 * 0.24));
+        if (overlapsRingRoad(cx, cz, Math.hypot(w, d) * 0.5 + 16)) return;
 
         // Mix towering skyscrapers, mid-rise offices, and brick apartments in every block
         const coreBoost = Math.pow(1 - Math.min(0.72, distFromCore * 0.72), 1.05);
@@ -1287,7 +1311,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       });
 
       // Add a bonus slender centerpiece tower inside busy downtown blocks so streets feel truly stacked!
-      if (distFromCore < 0.72 && seeded(seed * 23) > 0.35) {
+      if (distFromCore < 0.72 && seeded(seed * 23) > 0.35 && !overlapsRingRoad(blockX, blockZ, 72)) {
         const s = seeded(seed * 29);
         const h = Math.round((1 - distFromCore * 0.45) * (150 + s * 170) + 65);
         const w = 78;
@@ -1339,11 +1363,19 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     }
   }
 
-  // Street-lining shade trees along every major City avenue (outside intersections & narrower 3/4 road!)
+  // Street-lining shade trees along every major City avenue (outside intersections, ring freeway & narrower 3/4 road!)
   for (let offset = -2000; offset <= 2000; offset += 500) {
     for (let z = -2250; z <= 2250; z += 500) {
-      treePositions.push({ x: 6000 + offset + 27, z: z + 150, s: 0.95, tint: treeTints[Math.abs(offset + z) % treeTints.length] });
-      treePositions.push({ x: 6000 + offset - 27, z: z - 150, s: 0.95, tint: treeTints[Math.abs(offset - z) % treeTints.length] });
+      const tx1 = 6000 + offset + 27;
+      const tz1 = z + 150;
+      const tx2 = 6000 + offset - 27;
+      const tz2 = z - 150;
+      if (!overlapsRingRoad(tx1, tz1, 10)) {
+        treePositions.push({ x: tx1, z: tz1, s: 0.95, tint: treeTints[Math.abs(offset + z) % treeTints.length] });
+      }
+      if (!overlapsRingRoad(tx2, tz2, 10)) {
+        treePositions.push({ x: tx2, z: tz2, s: 0.95, tint: treeTints[Math.abs(offset - z) % treeTints.length] });
+      }
     }
   }
 
@@ -1917,6 +1949,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     [-7350, 2100, 185, 260],
   ];
   for (const [mx, mz, mr, mh] of mesas) {
+    if (overlapsRingRoad(mx, mz, mr + 14)) continue;
     const m = new THREE.Mesh(new THREE.CylinderGeometry(mr * 0.68, mr, mh, 9), mesaMat);
     m.position.set(mx, mh / 2, mz);
     m.receiveShadow = true;
@@ -2139,18 +2172,198 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   cactusInst.frustumCulled = false;
   root.add(cactusInst);
 
-  // Determine whether a world coordinate sits over open ocean water (off all 5 islands & bridges)
-  const isWaterAt = (x: number, z: number): boolean => {
+  // =========================================================================
+  // 6. GLACIER ISLAND (-6800, 0, -6800) — Frozen Tundra & Ice Research Base
+  // =========================================================================
+  addIslandBase(-6800, -6800, 4200, 4200, ZONE_SLAB_TOP, 0xcbd5e1);
+  const snowMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.72, metalness: 0.05 });
+  const iceMat = new THREE.MeshStandardMaterial({ color: 0x7dd3fc, roughness: 0.18, metalness: 0.35 });
+  const glacierSlab = new THREE.Mesh(new THREE.BoxGeometry(4200, ZONE_SLAB_THICKNESS, 4200), snowMat);
+  glacierSlab.position.set(-6800, ZONE_SLAB_TOP - ZONE_SLAB_THICKNESS / 2, -6800);
+  glacierSlab.receiveShadow = true;
+  glacierSlab.frustumCulled = false;
+  root.add(glacierSlab);
+  addRoadSlab(-6800, -6800, ROAD_WIDTH * 0.8, 3900, 0.14, tex.asphalt, 0x94a3b8);
+  const glacierCross = addRoadSlab(-6800, -6800, ROAD_WIDTH * 0.8, 3900, 0.145, tex.asphalt, 0x94a3b8);
+  glacierCross.rotation.y = Math.PI / 2;
+  for (let i = 0; i < 18; i++) {
+    const ang = (i / 18) * Math.PI * 2;
+    const rad = 650 + (i % 3) * 440;
+    const gx = -6800 + Math.cos(ang) * rad;
+    const gz = -6800 + Math.sin(ang) * rad;
+    const gr = 90 + (i % 4) * 38;
+    const gh = 110 + (i % 5) * 65;
+    const peak = new THREE.Mesh(new THREE.ConeGeometry(gr, gh, 7), i % 2 === 0 ? iceMat : snowMat);
+    peak.position.set(gx, gh / 2, gz);
+    root.add(peak);
+    obstacles.push({ minX: gx - gr, maxX: gx + gr, minZ: gz - gr, maxZ: gz + gr, minY: 0, topY: gh, shape: 'cylinder', cx: gx, cz: gz, radius: gr, topRadius: 6 });
+  }
+  const arcticBase = new THREE.Mesh(new THREE.BoxGeometry(280, 48, 220), new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.4, metalness: 0.35 }));
+  arcticBase.position.set(-6800, 24, -6800);
+  root.add(arcticBase);
+  obstacles.push({ minX: -6940, maxX: -6660, minZ: -6910, maxZ: -6690, minY: 0, topY: 48 });
+  addHelipad(-6800, 48, -6800, 32, true);
+
+  // =========================================================================
+  // 7. VOLCANO ISLAND (6800, 0, -6800) — Magma Caldera & Obsidian Towers
+  // =========================================================================
+  addIslandBase(6800, -6800, 4200, 4200, ZONE_SLAB_TOP, 0x3f3f46);
+  const basaltMat = new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.9, metalness: 0.12 });
+  const lavaMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+  const volcanoSlab = new THREE.Mesh(new THREE.BoxGeometry(4200, ZONE_SLAB_THICKNESS, 4200), basaltMat);
+  volcanoSlab.position.set(6800, ZONE_SLAB_TOP - ZONE_SLAB_THICKNESS / 2, -6800);
+  volcanoSlab.receiveShadow = true;
+  volcanoSlab.frustumCulled = false;
+  root.add(volcanoSlab);
+  addRoadSlab(6800, -6800, ROAD_WIDTH * 0.8, 3900, 0.14, tex.asphalt, 0x52525b);
+  const volcCross = addRoadSlab(6800, -6800, ROAD_WIDTH * 0.8, 3900, 0.145, tex.asphalt, 0x52525b);
+  volcCross.rotation.y = Math.PI / 2;
+  // Towering Central Volcano Cone + Glowing Lava Caldera
+  const volcanoCone = new THREE.Mesh(new THREE.CylinderGeometry(230, 620, 360, 14), basaltMat);
+  volcanoCone.position.set(6800, 180, -6800);
+  const caldera = new THREE.Mesh(new THREE.CylinderGeometry(210, 210, 8, 16), lavaMat);
+  caldera.position.set(6800, 358, -6800);
+  root.add(volcanoCone, caldera);
+  obstacles.push({ minX: 6180, maxX: 7420, minZ: -7420, maxZ: -6180, minY: 0, topY: 360, shape: 'cylinder', cx: 6800, cz: -6800, radius: 620, topRadius: 230 });
+  for (let i = 0; i < 4; i++) {
+    const lr = new THREE.Mesh(new THREE.BoxGeometry(58, 0.25, 1650), lavaMat);
+    lr.rotation.y = (i * Math.PI) / 4;
+    lr.position.set(6800, 0.04, -6800);
+    root.add(lr);
+  }
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const tx = 6800 + Math.cos(a) * 1280;
+    const tz = -6800 + Math.sin(a) * 1280;
+    const h = 68 + (i % 4) * 32;
+    const sp = new THREE.Mesh(new THREE.BoxGeometry(64, h, 64), basaltMat);
+    sp.position.set(tx, h / 2, tz);
+    root.add(sp);
+    obstacles.push({ minX: tx - 32, maxX: tx + 32, minZ: tz - 32, maxZ: tz + 32, minY: 0, topY: h });
+  }
+
+  // =========================================================================
+  // 8. JUNGLE ISLAND (-6800, 0, 6800) — Ancient Pyramid & Emerald Canopy
+  // =========================================================================
+  addIslandBase(-6800, 6800, 4200, 4200, ZONE_SLAB_TOP, 0x166534);
+  const jungleMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.92 });
+  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x78716c, roughness: 0.9 });
+  const jungleSlab = new THREE.Mesh(new THREE.BoxGeometry(4200, ZONE_SLAB_THICKNESS, 4200), jungleMat);
+  jungleSlab.position.set(-6800, ZONE_SLAB_TOP - ZONE_SLAB_THICKNESS / 2, 6800);
+  jungleSlab.receiveShadow = true;
+  jungleSlab.frustumCulled = false;
+  root.add(jungleSlab);
+  addRoadSlab(-6800, 6800, ROAD_WIDTH * 0.8, 3900, 0.14, tex.asphalt, 0x854d0e);
+  const junCross = addRoadSlab(-6800, 6800, ROAD_WIDTH * 0.8, 3900, 0.145, tex.asphalt, 0x854d0e);
+  junCross.rotation.y = Math.PI / 2;
+  // Stepped Ancient Stone Pyramid Temple
+  for (let tier = 0; tier < 5; tier++) {
+    const size = 340 - tier * 58;
+    const ty = tier * 24 + 12;
+    const tMesh = new THREE.Mesh(new THREE.BoxGeometry(size, 24, size), stoneMat);
+    tMesh.position.set(-6800, ty, 6800);
+    root.add(tMesh);
+    obstacles.push({
+      minX: -6800 - size / 2,
+      maxX: -6800 + size / 2,
+      minZ: 6800 - size / 2,
+      maxZ: 6800 + size / 2,
+      minY: tier * 24,
+      topY: (tier + 1) * 24,
+    });
+  }
+  addHelipad(-6800, 120, 6800, 28, true);
+  // Dense instanced emerald canopy trees
+  const jTrunkGeo = new THREE.CylinderGeometry(3.2, 4.5, 42, 6);
+  const jLeafGeo = new THREE.DodecahedronGeometry(26, 1);
+  const jTrees: Array<[number, number, number]> = [];
+  for (let i = 0; i < 140; i++) {
+    const ang = seeded(i * 17) * Math.PI * 2;
+    const r = 340 + seeded(i * 31) * 1650;
+    const tx = -6800 + Math.cos(ang) * r;
+    const tz = 6800 + Math.sin(ang) * r;
+    if (Math.abs(tx + 6800) < 52 || Math.abs(tz - 6800) < 52) continue;
+    jTrees.push([tx, tz, 0.75 + seeded(i * 13) * 0.75]);
+  }
+  const jTrunkInst = new THREE.InstancedMesh(jTrunkGeo, new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.92 }), jTrees.length);
+  const jLeafInst = new THREE.InstancedMesh(jLeafGeo, new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.85 }), jTrees.length);
+  jTrees.forEach(([tx, tz, s], idx) => {
+    dummy.position.set(tx, 21 * s, tz);
+    dummy.rotation.set(0, idx * 0.7, 0);
+    dummy.scale.set(s, s, s);
+    dummy.updateMatrix();
+    jTrunkInst.setMatrixAt(idx, dummy.matrix);
+    dummy.position.set(tx, 46 * s, tz);
+    dummy.updateMatrix();
+    jLeafInst.setMatrixAt(idx, dummy.matrix);
+  });
+  jTrunkInst.computeBoundingSphere();
+  jLeafInst.computeBoundingSphere();
+  root.add(jTrunkInst, jLeafInst);
+
+  // =========================================================================
+  // 9. CYBER ISLAND (6800, 0, 6800) — Neon Monoliths & Sky-Bridge Grid
+  // =========================================================================
+  addIslandBase(6800, 6800, 4200, 4200, ZONE_SLAB_TOP, 0x1e1b4b);
+  const cyberGroundMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.65 });
+  const cyberSlab = new THREE.Mesh(new THREE.BoxGeometry(4200, ZONE_SLAB_THICKNESS, 4200), cyberGroundMat);
+  cyberSlab.position.set(6800, ZONE_SLAB_TOP - ZONE_SLAB_THICKNESS / 2, 6800);
+  cyberSlab.receiveShadow = true;
+  cyberSlab.frustumCulled = false;
+  root.add(cyberSlab);
+  const neonCyan = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
+  const neonPink = new THREE.MeshBasicMaterial({ color: 0xd946ef });
+  addRoadSlab(6800, 6800, ROAD_WIDTH * 0.85, 3900, 0.14, tex.asphalt, 0x22d3ee);
+  const cybCross = addRoadSlab(6800, 6800, ROAD_WIDTH * 0.85, 3900, 0.145, tex.asphalt, 0xe879f9);
+  cybCross.rotation.y = Math.PI / 2;
+  for (let gx = -1; gx <= 1; gx++) {
+    for (let gz = -1; gz <= 1; gz++) {
+      if (gx === 0 && gz === 0) continue;
+      const bx = 6800 + gx * 980;
+      const bz = 6800 + gz * 980;
+      const bw = 180;
+      const bd = 180;
+      const bh = 160 + ((gx + gz + 4) % 3) * 110;
+      const mono = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bd), cyberGroundMat);
+      mono.position.set(bx, bh / 2, bz);
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(bw + 6, 6, bd + 6), (gx + gz) % 2 === 0 ? neonCyan : neonPink);
+      trim.position.set(bx, bh - 8, bz);
+      root.add(mono, trim);
+      obstacles.push({ minX: bx - bw / 2, maxX: bx + bw / 2, minZ: bz - bd / 2, maxZ: bz + bd / 2, minY: 0, topY: bh });
+      addHelipad(bx, bh, bz, 30, (gx + gz) % 2 === 0);
+    }
+  }
+  const cyberCore = new THREE.Mesh(new THREE.CylinderGeometry(75, 110, 420, 8), cyberGroundMat);
+  cyberCore.position.set(6800, 210, 6800);
+  const cyberHalo = new THREE.Mesh(new THREE.TorusGeometry(130, 6, 12, 40), neonCyan);
+  cyberHalo.rotation.x = Math.PI / 2;
+  cyberHalo.position.set(6800, 310, 6800);
+  root.add(cyberCore, cyberHalo);
+  obstacles.push({ minX: 6690, maxX: 6910, minZ: 6690, maxZ: 6910, minY: 0, topY: 420, shape: 'cylinder', cx: 6800, cz: 6800, radius: 110, topRadius: 75 });
+
+  // Solid raised island land check (EXCLUDES elevated bridges so boats can glide freely underneath!)
+  const isIslandLandAt = (x: number, z: number): boolean => {
     // Central hub island
-    if (x * x + z * z <= 425 * 425) return false;
+    if (x * x + z * z <= 425 * 425) return true;
     // Baseplate Island
-    if (Math.abs(x) <= 2328 && z >= -8328 && z <= -3672) return false;
+    if (Math.abs(x) <= 2328 && z >= -8328 && z <= -3672) return true;
     // Airport Island
-    if (Math.abs(x) <= 3178 && z >= 4172 && z <= 8528) return false;
+    if (Math.abs(x) <= 3178 && z >= 4172 && z <= 8528) return true;
     // City Island
-    if (x >= 3522 && x <= 8478 && Math.abs(z) <= 2478) return false;
+    if (x >= 3522 && x <= 8478 && Math.abs(z) <= 2478) return true;
     // Desert Island
-    if (x >= -8478 && x <= -3522 && Math.abs(z) <= 2478) return false;
+    if (x >= -8478 && x <= -3522 && Math.abs(z) <= 2478) return true;
+    // 4 New World-Sized Diagonal Islands
+    if (x >= -8920 && x <= -4680 && z >= -8920 && z <= -4680) return true; // Glacier
+    if (x >= 4680 && x <= 8920 && z >= -8920 && z <= -4680) return true; // Volcano
+    if (x >= -8920 && x <= -4680 && z >= 4680 && z <= 8920) return true; // Jungle
+    if (x >= 4680 && x <= 8920 && z >= 4680 && z <= 8920) return true; // Cyber
+    return false;
+  };
+
+  // Determine whether a world coordinate sits over open ocean water (off all 9 islands & bridges)
+  const isWaterAt = (x: number, z: number): boolean => {
+    if (isIslandLandAt(x, z)) return false;
     // N-S / E-W expressway bridges (3/4 width + tiny curb margin)
     const halfBridge = ROAD_WIDTH / 2 + 1.5;
     if (Math.abs(x) <= halfBridge && Math.abs(z) <= 5900) return false;
@@ -2204,6 +2417,10 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   };
 
   const getZoneAt = (x: number, z: number): ZoneId => {
+    if (x < -4400 && z < -4400) return 'glacier';
+    if (x > 4400 && z < -4400) return 'volcano';
+    if (x < -4400 && z > 4400) return 'jungle';
+    if (x > 4400 && z > 4400) return 'cyber';
     if (z < -3500 && Math.abs(x) < 2600) return 'baseplate';
     if (z > 3900 && Math.abs(x) < 3400) return 'airport';
     if (x > 3400 && Math.abs(z) < 2600) return 'city';
@@ -2220,6 +2437,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     groundHeightAt,
     rampSlopeAt,
     isWaterAt,
+    isIslandLandAt,
     getZoneAt,
     aircraftSpawns,
     skyMesh,

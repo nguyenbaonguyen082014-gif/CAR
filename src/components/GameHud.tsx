@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Crosshair,
   Eye,
+  LogOut,
   MapPin,
   Plane,
   RotateCcw,
@@ -13,13 +14,14 @@ import {
   Ship,
   Skull,
   Star,
+  Swords,
   Users,
   Volume2,
   VolumeX,
   Zap,
 } from 'lucide-react';
 import { AIRCRAFT, BOATS, CARS, CHARACTERS, MOTORBIKES, UTILITIES, WEAPONS, ZONES } from '../game/data';
-import { DrawerTab, HudSnapshot, ZoneId } from '../game/types';
+import { DrawerTab, HudSnapshot, MultiplayerSnapshot, ZoneId } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -39,6 +41,10 @@ interface GameHudProps {
   onToggleMute: () => void;
   onRespawn: (atHub?: boolean) => void;
   onSkipDeathAnim: () => void;
+  username: string;
+  onSignOut: () => void;
+  multiplayer: MultiplayerSnapshot;
+  onToggleMultiplayer: () => void;
 }
 
 function hexToCss(hex: number): string {
@@ -63,6 +69,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   onToggleMute,
   onRespawn,
   onSkipDeathAnim,
+  username,
+  onSignOut,
+  multiplayer,
+  onToggleMultiplayer,
 }) => {
   const [drawer, setDrawer] = useState<DrawerTab>('none');
   const [hudHidden, setHudHidden] = useState(false);
@@ -102,7 +112,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               Apex Proving Grounds
             </h1>
             <p className="mt-1 text-sm text-slate-200/90 max-w-2xl">
-              5 ocean-ringed islands · 8 2× hypercars · 10 motorbikes (750–1,250 mph) · 5 boats (500–1,000 mph) · Even city crowds & desert village
+              9 ocean-ringed islands · 8 2× hypercars · 10 motorbikes · 5 boats · 5 multiplayer modes
             </p>
           </div>
         </div>
@@ -317,7 +327,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 {(() => {
                   const size = 154;
                   const half = size / 2;
-                  const range = hud.mode === 'aircraft' || hud.mode === 'boat' ? 8800 : 8800;
+                  const range = 10400;
                   const scale = (half - 6) / range;
                   const toMapX = (wx: number) => half + (wx - hud.playerX) * scale;
                   const toMapY = (wz: number) => half + (wz - hud.playerZ) * scale;
@@ -380,6 +390,50 @@ export const GameHud: React.FC<GameHudProps> = ({
                         stroke="rgba(255,255,255,0.22)"
                         strokeWidth="0.6"
                       />
+                      {/* Glacier Island (NW) */}
+                      <rect
+                        x={toMapX(-8900)}
+                        y={toMapY(-8900)}
+                        width={4200 * scale}
+                        height={4200 * scale}
+                        rx="2"
+                        fill="#bae6fd"
+                        stroke="rgba(255,255,255,0.28)"
+                        strokeWidth="0.6"
+                      />
+                      {/* Volcano Island (NE) */}
+                      <rect
+                        x={toMapX(4700)}
+                        y={toMapY(-8900)}
+                        width={4200 * scale}
+                        height={4200 * scale}
+                        rx="2"
+                        fill="#7f1d1d"
+                        stroke="rgba(249,115,22,0.5)"
+                        strokeWidth="0.6"
+                      />
+                      {/* Jungle Island (SW) */}
+                      <rect
+                        x={toMapX(-8900)}
+                        y={toMapY(4700)}
+                        width={4200 * scale}
+                        height={4200 * scale}
+                        rx="2"
+                        fill="#166534"
+                        stroke="rgba(255,255,255,0.22)"
+                        strokeWidth="0.6"
+                      />
+                      {/* Cyber Island (SE) */}
+                      <rect
+                        x={toMapX(4700)}
+                        y={toMapY(4700)}
+                        width={4200 * scale}
+                        height={4200 * scale}
+                        rx="2"
+                        fill="#312e81"
+                        stroke="rgba(34,211,238,0.6)"
+                        strokeWidth="0.6"
+                      />
                       {/* Freeway Hub Island (Center) */}
                       <circle
                         cx={toMapX(0)}
@@ -389,6 +443,43 @@ export const GameHud: React.FC<GameHudProps> = ({
                         stroke="rgba(255,255,255,0.3)"
                         strokeWidth="0.7"
                       />
+                      {/* Battle Royale Storm Circle */}
+                      {multiplayer.inMatch && multiplayer.mode === 'battle_royale' && multiplayer.status === 'active' && (
+                        <circle
+                          cx={toMapX(multiplayer.stormX)}
+                          cy={toMapY(multiplayer.stormZ)}
+                          r={Math.max(4, multiplayer.stormRadius * scale)}
+                          fill="none"
+                          stroke="#c084fc"
+                          strokeWidth="1.4"
+                          strokeDasharray="3 2"
+                        />
+                      )}
+                      {/* Remote Multiplayer Blips (hidden for disguised props) */}
+                      {multiplayer.players.map((rp) => {
+                        if (rp.id === multiplayer.myId || !rp.alive || rp.role === 'prop') return null;
+                        let px = toMapX(rp.x);
+                        let py = toMapY(rp.z);
+                        const dx = px - half;
+                        const dy = py - half;
+                        const d = Math.hypot(dx, dy);
+                        const maxR = half - 6;
+                        if (d > maxR) {
+                          px = half + (dx / d) * maxR;
+                          py = half + (dy / d) * maxR;
+                        }
+                        return (
+                          <circle
+                            key={rp.id}
+                            cx={px}
+                            cy={py}
+                            r="3"
+                            fill={rp.color}
+                            stroke="#ffffff"
+                            strokeWidth="0.8"
+                          />
+                        );
+                      })}
                       {/* Police Blips */}
                       {hud.minimapCops.map((c, idx) => {
                         let cx = toMapX(c.x);
@@ -570,6 +661,18 @@ export const GameHud: React.FC<GameHudProps> = ({
               >
                 {hud.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
+              <span className="text-white/20 hidden md:inline">|</span>
+              <span className="hidden md:inline font-semibold text-amber-300 truncate max-w-[100px]">
+                {username}
+              </span>
+              <button
+                onClick={onSignOut}
+                className="cursor-pointer text-slate-400 hover:text-rose-400 transition-colors"
+                title="Sign Out"
+                aria-label="Sign Out"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
             </div>
 
             <div className="pointer-events-auto flex flex-wrap justify-end items-center gap-1 rounded-lg bg-[#0c121b]/84 border border-white/15 p-1">
@@ -628,6 +731,18 @@ export const GameHud: React.FC<GameHudProps> = ({
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>{hud.firstPerson ? '1st (-)' : '3rd (-)'}</span>
+              </button>
+              <span className="w-px h-4 bg-white/15 mx-0.5" />
+              <button
+                onClick={onToggleMultiplayer}
+                className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                  multiplayer.inMatch
+                    ? 'bg-purple-500 text-white'
+                    : 'bg-white/10 text-amber-300 hover:bg-white/20'
+                }`}
+              >
+                <Swords className="w-3.5 h-3.5" />
+                <span>{multiplayer.inMatch ? `MP (${multiplayer.players.length})` : 'Multiplayer'}</span>
               </button>
             </div>
           </div>

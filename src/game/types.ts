@@ -1,4 +1,62 @@
-export type ZoneId = 'freeway' | 'baseplate' | 'city' | 'airport' | 'desert';
+export type ZoneId =
+  | 'freeway'
+  | 'baseplate'
+  | 'city'
+  | 'airport'
+  | 'desert'
+  | 'glacier'
+  | 'volcano'
+  | 'jungle'
+  | 'cyber';
+
+export type MultiplayerMode =
+  | 'foa'
+  | 'battle_royale'
+  | 'last_man_standing'
+  | 'sniper_wars'
+  | 'prop_hunt';
+
+export type PropDisguiseKind = 'crate' | 'barrel' | 'rock' | 'tree' | 'cone' | 'car_prop';
+
+export interface AuthUser {
+  username: string;
+  token: string;
+}
+
+export interface RemotePlayerView {
+  id: string;
+  username: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  hp: number;
+  alive: boolean;
+  mode: PlayMode;
+  role: 'fighter' | 'hunter' | 'prop';
+  propKind: PropDisguiseKind;
+  kills: number;
+  deaths: number;
+  color: string;
+}
+
+export interface MultiplayerSnapshot {
+  connected: boolean;
+  inMatch: boolean;
+  mode: MultiplayerMode;
+  roomId: string;
+  status: 'lobby' | 'active' | 'ended';
+  roundTimer: number;
+  winner: string | null;
+  stormX: number;
+  stormZ: number;
+  stormRadius: number;
+  myRole: 'fighter' | 'hunter' | 'prop';
+  myPropKind: PropDisguiseKind;
+  myId: string | null;
+  players: RemotePlayerView[];
+}
 
 export type PlayMode = 'foot' | 'car' | 'bike' | 'boat' | 'aircraft';
 

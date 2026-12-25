@@ -10,7 +10,7 @@ import {
 } from './types';
 
 export const WORLD_RING_RADIUS = 6000;
-export const WORLD_BOUND = 10400;
+export const WORLD_BOUND = 12000;
 export const WATER_LEVEL = -12.0;
 export const ROAD_WIDTH = 42; // 3/4 of original 56
 export const CITY_AVENUE_WIDTH = 33; // 3/4 of original 44
@@ -60,6 +60,38 @@ export const ZONES: ZoneDef[] = [
     spawn: [-4850, 0, 0],
     yaw: Math.PI / 2,
     accent: '#EA580C',
+  },
+  {
+    id: 'glacier',
+    name: 'Glacier Island',
+    subtitle: 'Frozen Peaks · Ice Research Base',
+    spawn: [-6800, 0, -5600],
+    yaw: Math.PI,
+    accent: '#7DD3FC',
+  },
+  {
+    id: 'volcano',
+    name: 'Volcano Island',
+    subtitle: 'Magma Caldera · Obsidian Towers',
+    spawn: [6800, 0, -5600],
+    yaw: Math.PI,
+    accent: '#F97316',
+  },
+  {
+    id: 'jungle',
+    name: 'Jungle Island',
+    subtitle: 'Ancient Pyramid · Emerald Canopy',
+    spawn: [-6800, 0, 5600],
+    yaw: 0,
+    accent: '#22C55E',
+  },
+  {
+    id: 'cyber',
+    name: 'Cyber Island',
+    subtitle: 'Neon Monoliths · Sky-Bridge Grid',
+    spawn: [6800, 0, 5600],
+    yaw: 0,
+    accent: '#A855F7',
   },
 ];
 
