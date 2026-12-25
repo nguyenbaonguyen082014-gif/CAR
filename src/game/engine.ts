@@ -8,6 +8,7 @@ import {
   CHARACTERS,
   CITY_AVENUE_WIDTH,
   DESERT_VILLAGE_CENTER,
+  LOBBY_ROOMS,
   MOTORBIKES,
   MPH_TO_WORLD_SPEED,
   ROAD_WIDTH,
@@ -34,7 +35,7 @@ import {
   buildWeaponViewModel,
 } from './models';
 import { createProceduralTextures, ProceduralTextures } from './textures';
-import { HudSnapshot, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, ZoneId } from './types';
+import { HudSnapshot, MultiplayerMode, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, ZoneId } from './types';
 import { AIRPORT_RUNWAY_ZS, CITY_WATER_FEATURES, ObstacleBox, TargetEntity, WorldHandles, buildWorld } from './world';
 
 const VEHICLE_GRAVITY = 9.81; // Real Earth gravity (1 unit = 1m)
@@ -164,12 +165,20 @@ export class GameEngine {
 
   // Game state
   private started = false;
+  private lobbyMode: MultiplayerMode | null = null;
+  private lobbyGroup = new THREE.Group();
+  private lobbyStormRing: THREE.Mesh | null = null;
   private mode: PlayMode = 'foot';
   private zone: ZoneId = 'freeway';
   private score = 0;
   private hp = 100;
   private maxHp = 100;
   private dead = false;
+  private spectating = false;
+  private spectatePos = new THREE.Vector3();
+  private spectateTargetIdx = 0;
+  private spectateTargetName: string | null = null;
+  private vehiclesEnabled = true;
   private deathCause: string | null = null;
   private deathLocation = '';
   private deathAnimTimer = 0;
@@ -245,6 +254,7 @@ export class GameEngine {
     squat: number;
   }> = [];
   private carShadows: THREE.Mesh[] = [];
+  private carPlaques: THREE.Mesh[] = [];
   private activeCarIndex = -1;
 
   private bikeRigs: BikeRig[] = [];
@@ -261,6 +271,7 @@ export class GameEngine {
     squat: number;
   }> = [];
   private bikeShadows: THREE.Mesh[] = [];
+  private bikePlaques: THREE.Mesh[] = [];
   private activeBikeIndex = -1;
 
   private boatRigs: BoatRig[] = [];
@@ -379,14 +390,29 @@ export class GameEngine {
       charRig: CharacterRig;
       propMesh: THREE.Group | null;
       propKind: PropDisguiseKind | null;
+      vehicleMesh: THREE.Group | null;
+      vehicleKey: string | null;
       tagSprite: THREE.Sprite;
       tagKey: string;
       targetPos: THREE.Vector3;
       targetYaw: number;
+      targetVehiclePitch: number;
+      targetVehicleYaw: number;
+      targetVehicleRoll: number;
       color: string;
     }
   >();
   private onRemoteHit: ((targetId: string, damage: number, weapon: string) => void) | null = null;
+  private onRemoteRam: ((targetId: string, damage: number, impulseX: number, impulseZ: number, kind: 'vehicle' | 'runover') => void) | null = null;
+  private onPunchInvite: ((targetId: string) => void) | null = null;
+  private onLocalDeath: ((cause: string) => void) | null = null;
+  private mpMode: string = 'solo';
+  private myTeamId: string | null = null;
+  private ridingWithId: string | null = null;
+  private nearbyTeammateDriverId: string | null = null;
+  private nearbyTeammateLabel: string | null = null;
+  private ramCooldowns = new Map<string, number>();
+  private punchInviteCooldown = 0;
   private weaponLock: number | null = null;
   private myRole: 'fighter' | 'hunter' | 'prop' = 'fighter';
   private myPropDisguise: PropDisguiseKind | null = null;
@@ -563,6 +589,7 @@ export class GameEngine {
 
       this.carRigs.push(rig);
       this.carShadows.push(shadow);
+      this.carPlaques.push(plaque);
       this.carStates.push({
         pos: new THREE.Vector3(sx, sy, sz),
         yaw: 0,
@@ -598,6 +625,7 @@ export class GameEngine {
 
       this.bikeRigs.push(rig);
       this.bikeShadows.push(shadow);
+      this.bikePlaques.push(plaque);
       this.bikeStates.push({
         pos: new THREE.Vector3(sx, sy, sz),
         yaw: 0,
@@ -656,6 +684,7 @@ export class GameEngine {
     this.spawnNpcTraffic();
     this.spawnNpcPeople();
     this.spawnAmbientHelicopters();
+    this.buildLobbyRooms();
 
     // Grappling hook 3D cable & anchor claw (toggled visible while grappling)
     this.grappleLine = new THREE.Mesh(
@@ -758,6 +787,7 @@ export class GameEngine {
 
   // Public API for React UI
   public startGame() {
+    this.lobbyMode = null;
     this.started = true;
     this.dead = false;
     this.deathCause = null;
@@ -767,6 +797,245 @@ export class GameEngine {
     this.hp = this.maxHp;
     this.sound.unlock();
     this.pushHudSnapshot();
+  }
+
+  public enterLobby(mode: MultiplayerMode) {
+    const room = LOBBY_ROOMS[mode] ?? LOBBY_ROOMS.battle_royale;
+    this.lobbyMode = mode;
+    this.started = true;
+    this.dead = false;
+    this.deathCause = null;
+    this.deathLocation = '';
+    this.deathAnimTimer = 0;
+    this.clearDeathMarker();
+    this.hp = this.maxHp;
+    this.damageFlash = 0;
+    this.screenShake = 0;
+    this.wantedKills = 0;
+    this.wantedStars = 0;
+    this.wantedDecayTimer = 0;
+    this.clearPoliceUnits();
+    this.stopGrapple(false);
+    this.stowParachute();
+    this.exitAircraftInternal();
+    this.mode = 'foot';
+    this.activeCarIndex = -1;
+    this.activeBikeIndex = -1;
+    this.activeBoatIndex = -1;
+    this.activeAircraftIndex = -1;
+    this.ridingWithId = null;
+    this.inWater = false;
+    this.sinking = false;
+    this.mouseDown = false;
+    this.rightMouseDown = false;
+    this.freeLookActive = false;
+
+    const jitterX = (Math.random() - 0.5) * 10;
+    const jitterZ = (Math.random() - 0.5) * 6;
+    this.playerPos.set(room.x + jitterX, room.y, room.z + 8 + jitterZ);
+    this.playerVel.set(0, 0, 0);
+    this.playerYaw = Math.PI;
+    this.playerGrounded = true;
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.rotation.y = this.playerYaw;
+    this.playerRig.root.visible = !this.firstPerson;
+    this.fpWeaponGroup.visible = false;
+    this.camYaw = 0;
+    this.camPitch = 0.14;
+    this.manualLookTimer = 0;
+    this.camSmoothPos.set(this.playerPos.x, this.playerPos.y + 6.8, this.playerPos.z + 12);
+    this.camSmoothLook.set(this.playerPos.x, this.playerPos.y + 2.2, this.playerPos.z);
+    this.sound.unlock();
+    this.sound.playTeleport();
+    this.setKillFeed(`Entered ${room.name}`);
+    this.pushHudSnapshot();
+  }
+
+  public exitLobby(targetZone?: ZoneId) {
+    if (!this.lobbyMode && !targetZone) return;
+    const wasInLobby = this.lobbyMode !== null;
+    this.lobbyMode = null;
+    if (targetZone) {
+      this.started = true;
+      this.teleportToZone(targetZone);
+    } else if (wasInLobby) {
+      this.started = false;
+      this.freeLookActive = false;
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+      this.playerPos.set(0, this.world.groundHeightAt(0, 42), 42);
+      this.playerRig.root.position.copy(this.playerPos);
+      this.playerRig.root.visible = true;
+      this.fpWeaponGroup.visible = false;
+      this.pushHudSnapshot();
+    }
+  }
+
+  private buildLobbyRooms() {
+    this.scene.add(this.lobbyGroup);
+
+    const makeBanner = (title: string, hexColor: string): THREE.Mesh => {
+      const c = document.createElement('canvas');
+      c.width = 1024;
+      c.height = 192;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#0b1220';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.strokeStyle = hexColor;
+      ctx.lineWidth = 10;
+      ctx.strokeRect(10, 10, c.width - 20, c.height - 20);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 64px "Chakra Petch", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(title.toUpperCase(), c.width / 2, 78);
+      ctx.fillStyle = hexColor;
+      ctx.font = 'bold 30px "Chakra Petch", sans-serif';
+      ctx.fillText('WAITING FOR PLAYERS · WALK AROUND WHILE YOU WAIT', c.width / 2, 138);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return new THREE.Mesh(
+        new THREE.PlaneGeometry(34, 6.4),
+        new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide })
+      );
+    };
+
+    (Object.values(LOBBY_ROOMS) as (typeof LOBBY_ROOMS)[MultiplayerMode][]).forEach((room) => {
+      const g = new THREE.Group();
+      g.position.set(room.x, room.y, room.z);
+
+      const size = room.halfSize * 2;
+      const h = room.height;
+
+      const floorMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.25 });
+      const wallMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55, metalness: 0.35 });
+      const pillarMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.35, metalness: 0.65 });
+      const accentMat = new THREE.MeshBasicMaterial({ color: room.accent });
+
+      // Floor slab
+      const floor = new THREE.Mesh(new THREE.BoxGeometry(size, 1.4, size), floorMat);
+      floor.position.y = -0.7;
+      g.add(floor);
+
+      // Subtle floor grid border
+      const trimSize = size - 6;
+      const trimGeo = new THREE.BoxGeometry(trimSize, 0.08, 0.45);
+      for (const s of [-1, 1]) {
+        const tZ = new THREE.Mesh(trimGeo, accentMat);
+        tZ.position.set(0, 0.05, s * (trimSize / 2));
+        g.add(tZ);
+        const tX = new THREE.Mesh(trimGeo, accentMat);
+        tX.rotation.y = Math.PI / 2;
+        tX.position.set(s * (trimSize / 2), 0.05, 0);
+        g.add(tX);
+      }
+
+      // Glowing center pad ring
+      const padRing = new THREE.Mesh(new THREE.RingGeometry(5.2, 6.1, 48), new THREE.MeshBasicMaterial({ color: room.accent, side: THREE.DoubleSide }));
+      padRing.rotation.x = -Math.PI / 2;
+      padRing.position.y = 0.08;
+      g.add(padRing);
+
+      // Four enclosed perimeter walls with bright accent bands
+      for (let wi = 0; wi < 4; wi++) {
+        const wall = new THREE.Mesh(new THREE.BoxGeometry(size + 1.2, h, 1.2), wallMat);
+        const band = new THREE.Mesh(new THREE.BoxGeometry(size - 2, 0.45, 0.25), accentMat);
+        const ang = (wi * Math.PI) / 2;
+        const dist = room.halfSize + 0.6;
+        wall.position.set(Math.sin(ang) * dist, h / 2, Math.cos(ang) * dist);
+        wall.rotation.y = ang;
+        band.position.set(Math.sin(ang) * (room.halfSize - 0.15), 3.6, Math.cos(ang) * (room.halfSize - 0.15));
+        band.rotation.y = ang;
+        g.add(wall, band);
+      }
+
+      // Corner structural pillars + warm overhead lights
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const p = new THREE.Mesh(new THREE.BoxGeometry(2.6, h, 2.6), pillarMat);
+          p.position.set(sx * (room.halfSize - 1.3), h / 2, sz * (room.halfSize - 1.3));
+          g.add(p);
+        }
+      }
+
+      // High ceiling beams + glowing skylight dome panels so the room feels open & well-lit
+      const ceilMat = new THREE.MeshBasicMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.24, side: THREE.DoubleSide });
+      const ceil = new THREE.Mesh(new THREE.PlaneGeometry(size, size), ceilMat);
+      ceil.rotation.x = Math.PI / 2;
+      ceil.position.y = h;
+      g.add(ceil);
+
+      const frameMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.5 });
+      for (let b = -18; b <= 18; b += 18) {
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(size, 0.9, 1.2), frameMat);
+        beam.position.set(0, h - 0.3, b);
+        g.add(beam);
+      }
+
+      // Interior point light so players and props pop brightly inside the enclosed room
+      const roomLight = new THREE.PointLight(0xffffff, 2.2, 95, 1.2);
+      roomLight.position.set(0, h - 3.5, 0);
+      g.add(roomLight);
+      const accentLight = new THREE.PointLight(room.accent, 1.5, 55, 1.3);
+      accentLight.position.set(0, 6, 0);
+      g.add(accentLight);
+
+      // North-wall title banner
+      const banner = makeBanner(room.name, room.accentHex);
+      banner.position.set(0, 9.5, -room.halfSize + 0.35);
+      g.add(banner);
+
+      // Distinct themed 3D centerpiece props for each gamemode lobby
+      if (room.id === 'battle_royale') {
+        const stormGeo = new THREE.TorusGeometry(6.5, 0.28, 12, 48);
+        const stormMat = new THREE.MeshBasicMaterial({ color: 0xc084fc, transparent: true, opacity: 0.8 });
+        const stormRing = new THREE.Mesh(stormGeo, stormMat);
+        stormRing.rotation.x = Math.PI / 2;
+        stormRing.position.set(0, 4.2, -6);
+        g.add(stormRing);
+        this.lobbyStormRing = stormRing;
+        const crateMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.7 });
+        for (const [cx, cz] of [[-16, -15], [16, -15], [-16, 14], [16, 14]]) {
+          const crate = new THREE.Mesh(new THREE.BoxGeometry(3.2, 2.4, 3.2), crateMat);
+          crate.position.set(cx, 1.2, cz);
+          g.add(crate);
+        }
+      } else if (room.id === 'last_man_standing') {
+        const pedMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.3, metalness: 0.7 });
+        const p1 = new THREE.Mesh(new THREE.CylinderGeometry(4.6, 5.2, 0.8, 24), pedMat);
+        p1.position.set(0, 0.4, -7);
+        const p2 = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.0, 1.1, 24), new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.35 }));
+        p2.position.set(0, 1.35, -7);
+        g.add(p1, p2);
+      } else if (room.id === 'sniper_wars') {
+        for (const tx of [-12, 0, 12]) {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(0.6, 4.2, 0.6), pillarMat);
+          post.position.set(tx, 2.1, -room.halfSize + 4.5);
+          const outer = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 0.3, 24), new THREE.MeshBasicMaterial({ color: 0x0ea5e9 }));
+          outer.rotation.x = Math.PI / 2;
+          outer.position.set(tx, 4.6, -room.halfSize + 4.2);
+          const bull = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 0.36, 20), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+          bull.rotation.x = Math.PI / 2;
+          bull.position.set(tx, 4.6, -room.halfSize + 4.18);
+          g.add(post, outer, bull);
+        }
+      } else if (room.id === 'prop_hunt') {
+        const crate = new THREE.Mesh(new THREE.BoxGeometry(3.8, 3.8, 3.8), new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.8 }));
+        crate.position.set(-10, 1.9, -10);
+        const barrel = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 3.6, 16), new THREE.MeshStandardMaterial({ color: 0xe11d48, roughness: 0.5 }));
+        barrel.position.set(0, 1.8, -11);
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(1.7, 3.8, 12), new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.5 }));
+        cone.position.set(10, 1.9, -10);
+        g.add(crate, barrel, cone);
+      } else {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(6.2, 0.35, 12, 40), accentMat);
+        ring.position.set(0, 4.6, -8);
+        g.add(ring);
+      }
+
+      this.lobbyGroup.add(g);
+    });
   }
 
   public skipDeathAnim() {
@@ -842,6 +1111,9 @@ export class GameEngine {
   }
 
   private describeLocation(pos: THREE.Vector3): string {
+    if (this.lobbyMode) {
+      return LOBBY_ROOMS[this.lobbyMode]?.name ?? 'Multiplayer Lobby';
+    }
     const x = Math.round(pos.x);
     const z = Math.round(pos.z);
     const alt = Math.round(Math.max(0, pos.y));
@@ -951,9 +1223,7 @@ export class GameEngine {
       this.deathCause = cause;
       this.deathPos.copy(this.getActivePosition());
       this.deathLocation = this.describeLocation(this.deathPos);
-      this.deathAnimTimer = this.deathAnimDuration;
       this.deathHudTick = 0;
-      this.spawnDeathMarker(this.deathPos);
       this.keys.clear();
       this.mouseDown = false;
       this.rightMouseDown = false;
@@ -964,7 +1234,144 @@ export class GameEngine {
         document.exitPointerLock?.();
       }
       this.sound.updateEngine(false, 0, false);
+      this.ridingWithId = null;
+
+      // Non-FFA gamemodes put eliminated players straight into flying ghost spectator mode
+      const isNonFfa = this.mpMode !== 'solo' && this.mpMode !== 'foa';
+      if (isNonFfa) {
+        this.spectating = true;
+        this.deathAnimTimer = 0;
+        this.clearDeathMarker();
+        this.mode = 'foot';
+        this.activeCarIndex = -1;
+        this.activeBikeIndex = -1;
+        this.activeBoatIndex = -1;
+        this.activeAircraftIndex = -1;
+        this.playerRig.root.visible = false;
+        this.fpWeaponGroup.visible = false;
+        this.spectatePos.set(
+          this.deathPos.x,
+          Math.max(this.world.groundHeightAt(this.deathPos.x, this.deathPos.z) + 18, this.deathPos.y + 18),
+          this.deathPos.z
+        );
+        this.spectateTargetName = null;
+        this.camPitch = 0.25;
+        this.setKillFeed('Eliminated — Ghost Spectator Mode (WASD Fly · Space/Q Up/Down · Tab Next)');
+      } else {
+        this.spectating = false;
+        this.deathAnimTimer = this.deathAnimDuration;
+        this.spawnDeathMarker(this.deathPos);
+      }
+
+      this.onLocalDeath?.(cause);
       this.pushHudSnapshot();
+    }
+  }
+
+  public cycleSpectateTarget() {
+    if (!this.spectating) return;
+    const alive = this.remotePlayers.filter((p) => p.alive);
+    if (alive.length === 0) {
+      this.spectateTargetName = null;
+      this.setKillFeed('No living players to spectate');
+      this.pushHudSnapshot();
+      return;
+    }
+    this.spectateTargetIdx = (this.spectateTargetIdx + 1) % alive.length;
+    const tgt = alive[this.spectateTargetIdx];
+    this.spectatePos.set(tgt.x, Math.max(this.world.groundHeightAt(tgt.x, tgt.z) + 16, tgt.y + 16), tgt.z + 24);
+    this.camYaw = 0;
+    this.camPitch = 0.35;
+    this.spectateTargetName = tgt.username;
+    this.setKillFeed(`Spectating ${tgt.username}`);
+    this.pushHudSnapshot();
+  }
+
+  public spawnAt(x: number, z: number, zone?: ZoneId) {
+    this.lobbyMode = null;
+    this.started = true;
+    this.dead = false;
+    this.spectating = false;
+    this.spectateTargetName = null;
+    this.deathCause = null;
+    this.deathLocation = '';
+    this.deathAnimTimer = 0;
+    this.clearDeathMarker();
+    this.hp = this.maxHp;
+    this.damageFlash = 0;
+    this.screenShake = 0;
+    this.boostTimer = 0;
+    this.shieldTimer = 2.5; // Brief spawn protection
+    this.inWater = false;
+    this.sinking = false;
+    this.wantedKills = 0;
+    this.wantedStars = 0;
+    this.wantedDecayTimer = 0;
+    this.clearPoliceUnits();
+    this.stopGrapple(false);
+    this.stowParachute();
+    this.exitAircraftInternal();
+    this.ridingWithId = null;
+    this.mode = 'foot';
+    this.activeCarIndex = -1;
+    this.activeBikeIndex = -1;
+    this.activeBoatIndex = -1;
+    this.activeAircraftIndex = -1;
+    const gy = this.world.groundHeightAt(x, z);
+    const faceCenterYaw = Math.atan2(-x, -z);
+    this.playerPos.set(x, gy, z);
+    this.playerVel.set(0, 0, 0);
+    this.playerYaw = faceCenterYaw;
+    this.playerGrounded = true;
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.rotation.y = this.playerYaw;
+    this.playerRig.root.visible = !this.firstPerson;
+    this.fpWeaponGroup.visible = this.firstPerson;
+    this.camYaw = faceCenterYaw + Math.PI;
+    this.camPitch = 0.14;
+    this.manualLookTimer = 0;
+    this.camSmoothPos.set(x - Math.sin(faceCenterYaw) * 12, gy + 6, z - Math.cos(faceCenterYaw) * 12);
+    this.camSmoothLook.set(x, gy + 2, z);
+    this.zone = zone ?? this.world.getZoneAt(x, z);
+    this.applyVehiclesVisibility();
+    this.sound.unlock();
+    this.sound.playTeleport();
+    this.pushHudSnapshot();
+  }
+
+  private applyVehiclesVisibility() {
+    const show = this.vehiclesEnabled;
+    for (let i = 0; i < this.carRigs.length; i++) {
+      this.carRigs[i].root.visible = show;
+      if (this.carShadows[i]) this.carShadows[i].visible = show;
+      if (this.carPlaques[i]) this.carPlaques[i].visible = show;
+    }
+    for (let i = 0; i < this.bikeRigs.length; i++) {
+      this.bikeRigs[i].root.visible = show;
+      if (this.bikeShadows[i]) this.bikeShadows[i].visible = show;
+      if (this.bikePlaques[i]) this.bikePlaques[i].visible = show;
+    }
+    for (let i = 0; i < this.boatRigs.length; i++) {
+      this.boatRigs[i].root.visible = show;
+    }
+    for (let i = 0; i < this.aircraftRigs.length; i++) {
+      this.aircraftRigs[i].root.visible = show;
+    }
+    if (this.npcCarBodyInst) this.npcCarBodyInst.visible = show;
+    if (this.npcCarCabinInst) this.npcCarCabinInst.visible = show;
+
+    if (!show && this.mode !== 'foot') {
+      const cur = this.getActivePosition();
+      this.mode = 'foot';
+      this.activeCarIndex = -1;
+      this.activeBikeIndex = -1;
+      this.activeBoatIndex = -1;
+      this.activeAircraftIndex = -1;
+      this.ridingWithId = null;
+      this.playerPos.set(cur.x, this.world.groundHeightAt(cur.x, cur.z), cur.z);
+      this.playerRig.root.position.copy(this.playerPos);
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
     }
   }
 
@@ -1024,6 +1431,10 @@ export class GameEngine {
 
   public selectCar(index: number, enterImmediately = true) {
     if (this.dead) return;
+    if (!this.vehiclesEnabled) {
+      this.setKillFeed('Vehicles are disabled in this gamemode');
+      return;
+    }
     const safe = ((index % CARS.length) + CARS.length) % CARS.length;
     this.selectedCarIndex = safe;
     const st = this.carStates[safe];
@@ -1070,6 +1481,10 @@ export class GameEngine {
 
   public selectBike(index: number, enterImmediately = true) {
     if (this.dead) return;
+    if (!this.vehiclesEnabled) {
+      this.setKillFeed('Vehicles are disabled in this gamemode');
+      return;
+    }
     const safe = ((index % MOTORBIKES.length) + MOTORBIKES.length) % MOTORBIKES.length;
     this.selectedBikeIndex = safe;
     const st = this.bikeStates[safe];
@@ -1115,6 +1530,10 @@ export class GameEngine {
 
   public selectBoat(index: number, enterImmediately = true) {
     if (this.dead) return;
+    if (!this.vehiclesEnabled) {
+      this.setKillFeed('Vehicles are disabled in this gamemode');
+      return;
+    }
     const safe = ((index % BOATS.length) + BOATS.length) % BOATS.length;
     this.selectedBoatIndex = safe;
     const def = BOATS[safe];
@@ -1158,6 +1577,10 @@ export class GameEngine {
 
   public summonAndEnterAircraft(index: number) {
     if (this.dead) return;
+    if (!this.vehiclesEnabled) {
+      this.setKillFeed('Vehicles are disabled in this gamemode');
+      return;
+    }
     const safe = ((index % AIRCRAFT.length) + AIRCRAFT.length) % AIRCRAFT.length;
     this.selectedAircraftIndex = safe;
     this.activeAircraftIndex = safe;
@@ -1467,6 +1890,44 @@ export class GameEngine {
 
   public toggleEnterExitVehicle() {
     if (this.dead) return;
+    // Exit if currently riding as a passenger in a teammate's vehicle
+    if (this.ridingWithId) {
+      const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
+      const isAir = driver?.vehicleKind === 'aircraft';
+      const rightX = Math.cos(driver?.vehicleYaw ?? this.playerYaw);
+      const rightZ = -Math.sin(driver?.vehicleYaw ?? this.playerYaw);
+      const exitX = (driver?.x ?? this.playerPos.x) + rightX * 8;
+      const exitZ = (driver?.z ?? this.playerPos.z) + rightZ * 8;
+      const curY = driver?.y ?? this.playerPos.y;
+      const gY = this.roofSurfaceAt(exitX, exitZ, curY);
+      const midair = isAir && curY > gY + 8;
+      this.ridingWithId = null;
+      this.mode = 'foot';
+      this.playerPos.set(exitX, midair ? Math.max(gY, curY + 2) : gY, exitZ);
+      this.playerRig.root.position.copy(this.playerPos);
+      this.playerRig.root.visible = !this.firstPerson;
+      this.fpWeaponGroup.visible = this.firstPerson;
+      if (midair) {
+        this.playerGrounded = false;
+        this.parachuteActive = true;
+        this.freefallingFromAir = true;
+        this.parachuteGroup.visible = true;
+        this.parachuteGroup.position.copy(this.playerPos);
+        this.sound.playParachute();
+        this.setKillFeed('Bailed Out of Teammate Aircraft! Parachute Open');
+      } else {
+        this.playerVel.set(0, 0, 0);
+        this.setKillFeed('Exited teammate vehicle');
+        this.sound.playCycle();
+      }
+      this.pushHudSnapshot();
+      return;
+    }
+    if (!this.vehiclesEnabled) {
+      this.setKillFeed('Vehicles are disabled in this gamemode');
+      return;
+    }
+
     if (this.mode === 'car' && this.activeCarIndex >= 0) {
       const st = this.carStates[this.activeCarIndex];
       this.mode = 'foot';
@@ -1597,6 +2058,24 @@ export class GameEngine {
       this.activeAircraftIndex = -1;
       this.pushHudSnapshot();
       return;
+    }
+
+    // On foot: prioritize hopping into a nearby teammate's vehicle (even a Blackbird!)
+    if (this.nearbyTeammateDriverId) {
+      const driver = this.remotePlayers.find((p) => p.id === this.nearbyTeammateDriverId);
+      if (driver && driver.alive && driver.vehicleKind && this.isTeammate(driver)) {
+        this.ridingWithId = driver.id;
+        this.mode = 'foot';
+        this.playerRig.root.visible = false;
+        this.fpWeaponGroup.visible = false;
+        this.stopGrapple(false);
+        this.stowParachute();
+        this.sound.playTeleport();
+        const vName = this.getRemoteVehicleName(driver);
+        this.setKillFeed(`Hopped in ${driver.username}'s ${vName}! Press E to exit`);
+        this.pushHudSnapshot();
+        return;
+      }
     }
 
     // On foot: check nearest aircraft
@@ -1744,6 +2223,18 @@ export class GameEngine {
 
     if (!this.started) return;
     if (this.dead) {
+      if (this.spectating) {
+        if (code === 'Tab' && !wasDown) {
+          e.preventDefault();
+          this.cycleSpectateTarget();
+        } else if (code === 'Escape') {
+          this.freeLookActive = false;
+          if (document.pointerLockElement === this.renderer.domElement) {
+            document.exitPointerLock?.();
+          }
+        }
+        return;
+      }
       if ((code === 'Space' || code === 'Enter') && !wasDown) {
         if (this.deathAnimTimer > 0 && this.deathAnimTimer < this.deathAnimDuration - 0.5) {
           this.skipDeathAnim();
@@ -1759,6 +2250,19 @@ export class GameEngine {
       this.freeLookActive = false;
       if (document.pointerLockElement === this.renderer.domElement) {
         document.exitPointerLock?.();
+      }
+      return;
+    }
+
+    // Keep players safely on foot inside lobby rooms (allow walking, jumping, sprinting, 1st/3rd view)
+    if (this.lobbyMode) {
+      if ((code === 'Minus' || code === 'NumpadSubtract' || e.key === '-') && !wasDown) {
+        e.preventDefault();
+        this.toggleFirstPerson();
+      } else if (code === 'Space' && !wasDown && this.playerGrounded) {
+        this.playerVel.y = 16.5;
+        this.playerGrounded = false;
+        this.sound.playJump();
       }
       return;
     }
@@ -1783,17 +2287,19 @@ export class GameEngine {
     if (code === 'Digit0' && !wasDown) {
       this.triggerUtility();
     }
-    if (code === 'KeyC' && !wasDown) {
-      this.selectCar(this.selectedCarIndex, true);
-    }
-    if (code === 'KeyK' && !wasDown) {
-      this.selectBike(this.selectedBikeIndex, true);
-    }
-    if (code === 'KeyU' && !wasDown) {
-      this.selectBoat(this.selectedBoatIndex, true);
-    }
-    if (code === 'KeyX' && !wasDown) {
-      this.summonAndEnterAircraft(this.selectedAircraftIndex);
+    if (this.vehiclesEnabled) {
+      if (code === 'KeyC' && !wasDown) {
+        this.selectCar(this.selectedCarIndex, true);
+      }
+      if (code === 'KeyK' && !wasDown) {
+        this.selectBike(this.selectedBikeIndex, true);
+      }
+      if (code === 'KeyU' && !wasDown) {
+        this.selectBoat(this.selectedBoatIndex, true);
+      }
+      if (code === 'KeyX' && !wasDown) {
+        this.summonAndEnterAircraft(this.selectedAircraftIndex);
+      }
     }
     if (code === 'KeyB' && !wasDown && this.mode === 'aircraft') {
       this.dropAircraftBomb();
@@ -1855,7 +2361,7 @@ export class GameEngine {
   }
 
   private handleMouseDown(e: MouseEvent) {
-    if (!this.started || this.dead) return;
+    if (!this.started || (this.dead && !this.spectating)) return;
     this.sound.unlock();
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
@@ -1873,12 +2379,15 @@ export class GameEngine {
           // Fallback freeLookActive handles mouse look cleanly
         }
       }
-      this.mouseDown = true;
-      if (this.mode === 'foot') this.fireCurrentWeapon();
-      else if (this.mode === 'aircraft') this.fireAircraftCannon();
+      if (this.spectating) return;
+      this.mouseDown = !this.lobbyMode;
+      if (!this.lobbyMode) {
+        if (this.mode === 'foot') this.fireCurrentWeapon();
+        else if (this.mode === 'aircraft') this.fireAircraftCannon();
+      }
     } else if (e.button === 2) {
       this.rightMouseDown = true;
-      if (this.mode === 'aircraft') this.dropAircraftBomb();
+      if (!this.lobbyMode && !this.spectating && this.mode === 'aircraft') this.dropAircraftBomb();
     }
   }
 
@@ -1888,7 +2397,7 @@ export class GameEngine {
   }
 
   private handleMouseMove(e: MouseEvent) {
-    if (!this.started || this.dead) return;
+    if (!this.started || (this.dead && !this.spectating)) return;
     if (!this.pointerLocked && !this.freeLookActive && !this.rightMouseDown) {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
@@ -1977,13 +2486,37 @@ export class GameEngine {
           }
         }
         const cHitR = (NPC_CAR_RADIUS + 4.8) * (NPC_CAR_RADIUS + 4.8);
-        for (let i = 0; i < NPC_CAR_COUNT; i++) {
-          if (!this.npcCarAlive[i]) continue;
-          const dx = this.npcCarX[i] - origin.x;
-          const dz = this.npcCarZ[i] - origin.z;
-          if (dx * dx + dz * dz < cHitR) {
-            this.damageNpcCarIdx(i, def.damage, 'Smashed Car');
-            this.spawnBurst(_v3.set(this.npcCarX[i], this.npcCarY[i] + 1.5, this.npcCarZ[i]), 0xfbbf24, 8, 10);
+        if (this.vehiclesEnabled) {
+          for (let i = 0; i < NPC_CAR_COUNT; i++) {
+            if (!this.npcCarAlive[i]) continue;
+            const dx = this.npcCarX[i] - origin.x;
+            const dz = this.npcCarZ[i] - origin.z;
+            if (dx * dx + dz * dz < cHitR) {
+              this.damageNpcCarIdx(i, def.damage, 'Smashed Car');
+              this.spawnBurst(_v3.set(this.npcCarX[i], this.npcCarY[i] + 1.5, this.npcCarZ[i]), 0xfbbf24, 8, 10);
+            }
+          }
+        }
+        // Remote players: in FFA, punching a teammate does NOTHING; punching a non-teammate sends a team invite!
+        for (const rp of this.remotePlayers) {
+          if (!rp.alive) continue;
+          const d = Math.hypot(rp.x - origin.x, rp.y + 1.8 - origin.y, rp.z - origin.z);
+          if (d < 6.8) {
+            if (this.mpMode === 'foa') {
+              if (this.isTeammate(rp)) {
+                // Punching someone on your team does nothing
+                continue;
+              }
+              if (this.punchInviteCooldown <= 0) {
+                this.punchInviteCooldown = 0.65;
+                this.onPunchInvite?.(rp.id);
+                this.spawnBurst(_v3.set(rp.x, rp.y + 2.0, rp.z), 0x38bdf8, 8, 8);
+              }
+            } else if (!this.isTeammate(rp)) {
+              this.hitMarkerTimer = 0.25;
+              this.onRemoteHit?.(rp.id, def.damage, 'Fist');
+              this.spawnBurst(_v3.set(rp.x, rp.y + 2.0, rp.z), 0xfbbf24, 8, 9);
+            }
           }
         }
         break;
@@ -2099,18 +2632,20 @@ export class GameEngine {
     }
 
     const carRadSq = (NPC_CAR_RADIUS + 1.4) * (NPC_CAR_RADIUS + 1.4);
-    for (let i = 0; i < NPC_CAR_COUNT; i++) {
-      if (!this.npcCarAlive[i]) continue;
-      const tx = this.npcCarX[i] - origin.x;
-      const ty = this.npcCarY[i] + 2.0 - origin.y;
-      const tz = this.npcCarZ[i] - origin.z;
-      const proj = tx * dir.x + ty * dir.y + tz * dir.z;
-      if (proj < 0 || proj > hitDist) continue;
-      const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
-      if (perpSq <= carRadSq) {
-        hitDist = proj;
-        hitKind = 'car';
-        hitCarIdx = i;
+    if (this.vehiclesEnabled) {
+      for (let i = 0; i < NPC_CAR_COUNT; i++) {
+        if (!this.npcCarAlive[i]) continue;
+        const tx = this.npcCarX[i] - origin.x;
+        const ty = this.npcCarY[i] + 2.0 - origin.y;
+        const tz = this.npcCarZ[i] - origin.z;
+        const proj = tx * dir.x + ty * dir.y + tz * dir.z;
+        if (proj < 0 || proj > hitDist) continue;
+        const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
+        if (perpSq <= carRadSq) {
+          hitDist = proj;
+          hitKind = 'car';
+          hitCarIdx = i;
+        }
       }
     }
 
@@ -2151,7 +2686,7 @@ export class GameEngine {
 
     let hitRemoteId: string | null = null;
     for (const rp of this.remotePlayers) {
-      if (!rp.alive) continue;
+      if (!rp.alive || this.isTeammate(rp)) continue;
       const tx = rp.x - origin.x;
       const ty = rp.y + 2.1 - origin.y;
       const tz = rp.z - origin.z;
@@ -2623,12 +3158,23 @@ export class GameEngine {
       }
     }
     for (const rp of this.remotePlayers) {
-      if (!rp.alive) continue;
+      if (!rp.alive || this.isTeammate(rp)) continue;
       const dist = Math.hypot(rp.x - pos.x, rp.y - pos.y, rp.z - pos.z);
       if (dist <= radius + 4.0) {
         const falloff = Math.max(0.25, 1 - dist / (radius + 4.0));
         this.hitMarkerTimer = 0.25;
         this.onRemoteHit?.(rp.id, Math.round(damage * falloff), 'Explosion');
+      }
+    }
+    // Self-damage: weapons & explosions also damage the user when detonated too close!
+    if (!this.dead) {
+      const myPos = this.getActivePosition();
+      const selfDist = Math.hypot(myPos.x - pos.x, myPos.y - pos.y, myPos.z - pos.z);
+      const selfRadius = radius + 3.2;
+      if (selfDist <= selfRadius) {
+        const falloff = Math.max(0.22, 1 - selfDist / selfRadius);
+        const selfDmg = Math.max(6, Math.min(100, Math.round(damage * falloff * 0.65)));
+        this.applyPlayerDamage(selfDmg, 'Caught in Your Own Weapon Blast');
       }
     }
   }
@@ -2681,8 +3227,11 @@ export class GameEngine {
     const ca = this.npcCarCabinInst.instanceMatrix.array as Float32Array;
     const o = i * 16;
     if (!this.npcCarAlive[i]) {
-      ba[o] = 0; ba[o + 5] = 0; ba[o + 10] = 0;
-      ca[o] = 0; ca[o + 5] = 0; ca[o + 10] = 0;
+      // Zero ALL 16 matrix floats (not just diagonal) so rotated dead cars never shear into flat marks
+      ba.fill(0, o, o + 16);
+      ba[o + 13] = -9999;
+      ca.fill(0, o, o + 16);
+      ca[o + 13] = -9999;
       return;
     }
     const yaw = this.npcCarYaw[i];
@@ -2708,8 +3257,11 @@ export class GameEngine {
     const ha = this.npcPedHeadInst.instanceMatrix.array as Float32Array;
     const o = i * 16;
     if (!this.npcPedAlive[i]) {
-      ta[o] = 0; ta[o + 5] = 0; ta[o + 10] = 0;
-      ha[o] = 0; ha[o + 5] = 0; ha[o + 10] = 0;
+      // Zero ALL 16 matrix floats (not just diagonal) so rotated dead pedestrians never shear into flat marks
+      ta.fill(0, o, o + 16);
+      ta[o + 13] = -9999;
+      ha.fill(0, o, o + 16);
+      ha[o + 13] = -9999;
       return;
     }
     const yaw = this.npcPedYaw[i];
@@ -2732,7 +3284,7 @@ export class GameEngine {
   }
 
   private damageNpcCarIdx(i: number, dmg: number, label = 'Traffic Wreck') {
-    if (!this.npcCarAlive[i]) return;
+    if (!this.vehiclesEnabled || !this.npcCarAlive[i]) return;
     this.npcCarHp[i] -= dmg;
     this.hitMarkerTimer = 0.22;
     this.sound.playHit();
@@ -4086,6 +4638,51 @@ export class GameEngine {
       return;
     }
 
+    // Ghost Spectator Mode (non-FFA death): fly freely around as an invisible ghost and watch others play!
+    if (this.dead && this.spectating) {
+      const fwdIn =
+        (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
+        (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
+      const sideIn =
+        (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
+        (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
+      const upIn =
+        (this.keys.has('Space') ? 1 : 0) -
+        (this.keys.has('KeyQ') || this.keys.has('KeyC') ? 1 : 0);
+      const fast = this.keys.has('ControlLeft') || this.keys.has('ControlRight');
+      const flySpd = fast ? 155 : 55;
+
+      const sinY = Math.sin(this.camYaw);
+      const cosY = Math.cos(this.camYaw);
+      const moveX = -sinY * fwdIn + cosY * sideIn;
+      const moveZ = -cosY * fwdIn - sinY * sideIn;
+      const moveLen = Math.hypot(moveX, moveZ);
+      if (moveLen > 0.01) {
+        this.spectatePos.x += (moveX / moveLen) * flySpd * dt;
+        this.spectatePos.z += (moveZ / moveLen) * flySpd * dt;
+        this.spectateTargetName = null;
+      }
+      this.spectatePos.y += upIn * flySpd * 0.85 * dt;
+      this.spectatePos.x = THREE.MathUtils.clamp(this.spectatePos.x, -WORLD_BOUND, WORLD_BOUND);
+      this.spectatePos.z = THREE.MathUtils.clamp(this.spectatePos.z, -WORLD_BOUND, WORLD_BOUND);
+      this.spectatePos.y = THREE.MathUtils.clamp(this.spectatePos.y, WATER_LEVEL + 2, 1600);
+
+      const cosP = Math.cos(this.camPitch);
+      _fwd.set(-Math.sin(this.camYaw) * cosP, -Math.sin(this.camPitch), -Math.cos(this.camYaw) * cosP);
+      this.camera.position.copy(this.spectatePos);
+      this.camera.lookAt(_camDesired.copy(this.spectatePos).add(_fwd));
+      this.world.skyMesh.position.copy(this.camera.position);
+      this.sunLight.position.set(this.spectatePos.x + 110, Math.max(160, this.spectatePos.y + 150), this.spectatePos.z + 90);
+      this.sunLight.target.position.set(this.spectatePos.x, Math.max(0, this.spectatePos.y * 0.3), this.spectatePos.z);
+
+      this.updateMultiplayerVisuals(dt);
+      this.updateProjectiles(dt);
+      this.updateParticles(dt);
+      this.updateBeams(dt);
+      this.sound.updateEngine(false, 0, false);
+      return;
+    }
+
     // Dead state: 5-second cinematic animation focusing on exact location & cause, then keep orbiting behind death card
     if (this.dead) {
       if (this.deathAnimTimer > 0) {
@@ -4182,6 +4779,27 @@ export class GameEngine {
       return;
     }
 
+    // Animate floating Battle Royale lobby storm ring
+    if (this.lobbyStormRing) {
+      const pulse = 0.72 + Math.sin(this.elapsed * 1.6) * 0.24;
+      this.lobbyStormRing.scale.set(pulse, pulse, 1);
+      this.lobbyStormRing.rotation.z += dt * 0.7;
+    }
+
+    // Dedicated off-map lobby room loop (walk around with other waiting players, no weapons/police)
+    if (this.lobbyMode) {
+      this.updateFoot(dt);
+      this.updateMultiplayerVisuals(dt);
+      this.updateCamera(dt);
+      const ap = this.getActivePosition();
+      this.sunLight.position.set(ap.x + 40, ap.y + 80, ap.z + 40);
+      this.sunLight.target.position.copy(ap);
+      this.world.skyMesh.position.copy(this.camera.position);
+      this.nearbyInteractPrompt = null;
+      this.sound.updateEngine(false, 0, false);
+      return;
+    }
+
     // Continuous auto-fire
     const curWeapon = WEAPONS[this.activeWeaponSlot - 1];
     if ((this.mouseDown || this.keys.has('KeyF'))) {
@@ -4224,19 +4842,43 @@ export class GameEngine {
     // Keep sky dome centered on camera
     this.world.skyMesh.position.copy(this.camera.position);
 
-    // Check nearby interact prompt when on foot (cars, bikes, boats, aircraft)
+    // Check nearby interact prompt when on foot (teammate vehicles, cars, bikes, boats, aircraft)
     this.nearbyInteractPrompt = null;
-    if (this.mode === 'foot') {
+    this.nearbyTeammateDriverId = null;
+    this.nearbyTeammateLabel = null;
+    if (this.ridingWithId) {
+      const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
+      if (!driver || !driver.alive || !driver.vehicleKind || !this.isTeammate(driver)) {
+        this.ridingWithId = null;
+        this.playerRig.root.visible = !this.firstPerson;
+        this.fpWeaponGroup.visible = this.firstPerson;
+      } else {
+        this.nearbyInteractPrompt = `Riding with ${driver.username} (${this.getRemoteVehicleName(driver)}) · Press E to exit`;
+      }
+    } else if (this.mode === 'foot') {
       let foundPrompt: string | null = null;
-      let bestCarDist = 15;
-      for (let i = 0; i < this.carStates.length; i++) {
-        const d = this.playerPos.distanceTo(this.carStates[i].pos);
-        if (d < bestCarDist) {
-          bestCarDist = d;
-          foundPrompt = `Press E to drive ${CARS[i].name} (${CARS[i].topSpeedMph} MPH)`;
+      // Check teammate-driven vehicles FIRST so you can easily hop into a swooping Blackbird!
+      for (const rp of this.remotePlayers) {
+        if (!rp.alive || !rp.vehicleKind || !this.isTeammate(rp)) continue;
+        const maxDist = rp.vehicleKind === 'aircraft' || rp.vehicleKind === 'boat' ? 30 : 18;
+        if (this.playerPos.distanceTo(_v3.set(rp.x, rp.y, rp.z)) < maxDist) {
+          this.nearbyTeammateDriverId = rp.id;
+          this.nearbyTeammateLabel = this.getRemoteVehicleName(rp);
+          foundPrompt = `Press E to hop in ${rp.username}'s ${this.nearbyTeammateLabel}`;
+          break;
         }
       }
-      if (!foundPrompt) {
+      let bestCarDist = 15;
+      if (!foundPrompt && this.vehiclesEnabled) {
+        for (let i = 0; i < this.carStates.length; i++) {
+          const d = this.playerPos.distanceTo(this.carStates[i].pos);
+          if (d < bestCarDist) {
+            bestCarDist = d;
+            foundPrompt = `Press E to drive ${CARS[i].name} (${CARS[i].topSpeedMph} MPH)`;
+          }
+        }
+      }
+      if (!foundPrompt && this.vehiclesEnabled) {
         let bestBikeDist = 9;
         for (let i = 0; i < this.bikeStates.length; i++) {
           const d = this.playerPos.distanceTo(this.bikeStates[i].pos);
@@ -4246,7 +4888,7 @@ export class GameEngine {
           }
         }
       }
-      if (!foundPrompt) {
+      if (!foundPrompt && this.vehiclesEnabled) {
         for (let i = 0; i < this.boatStates.length; i++) {
           if (this.playerPos.distanceTo(this.boatStates[i].pos) < 18) {
             foundPrompt = `Press E to pilot ${BOATS[i].name} (${BOATS[i].topSpeedMph} MPH)`;
@@ -4254,7 +4896,7 @@ export class GameEngine {
           }
         }
       }
-      if (!foundPrompt) {
+      if (!foundPrompt && this.vehiclesEnabled) {
         for (let i = 0; i < this.aircraftStates.length; i++) {
           if (this.playerPos.distanceTo(this.aircraftStates[i].pos) < 16) {
             foundPrompt = `Press E to fly ${AIRCRAFT[i].name}`;
@@ -4273,6 +4915,32 @@ export class GameEngine {
   }
 
   private updateFoot(dt: number) {
+    // If riding as a passenger in a teammate's vehicle, track their vehicle smoothly!
+    if (this.ridingWithId) {
+      const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
+      if (driver && driver.alive && driver.vehicleKind && this.isTeammate(driver)) {
+        const seat = this.getPassengerOffset(driver.vehicleKind);
+        const euler = new THREE.Euler(driver.vehiclePitch, driver.vehicleYaw, driver.vehicleRoll, 'YXZ');
+        seat.applyEuler(euler);
+        this.playerPos.set(driver.x + seat.x, driver.y + seat.y, driver.z + seat.z);
+        this.playerYaw = driver.vehicleYaw;
+        this.playerVel.set(0, 0, 0);
+        this.playerGrounded = driver.vehicleKind !== 'aircraft';
+        this.inWater = false;
+        this.playerRig.root.visible = false;
+        if (!this.rightMouseDown && this.manualLookTimer <= 0) {
+          let diff = driver.vehicleYaw + Math.PI - this.camYaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          this.camYaw += diff * Math.min(1, dt * 6);
+        }
+        return;
+      } else {
+        this.ridingWithId = null;
+        this.playerRig.root.visible = !this.firstPerson;
+      }
+    }
+
     const fwdInput =
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
@@ -4389,7 +5057,7 @@ export class GameEngine {
         this.parachuteGroup.rotation.z = Math.sin(this.parachuteSway) * 0.14 - sideInput * 0.12;
         this.parachuteGroup.rotation.x = fwdInput * 0.12;
       }
-    } else {
+    } else if (!this.lobbyMode) {
       // Gravity & ground/ramp/rooftop collision (also handles freefall after cutting chute!)
       const gravity = this.freefallingFromAir ? 32 : 38;
       this.playerVel.y = Math.max(this.freefallingFromAir ? -56 : -95, this.playerVel.y - gravity * dt);
@@ -4426,9 +5094,26 @@ export class GameEngine {
       }
     }
 
-    this.resolveObstacles(this.playerPos, 1.0);
-    this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -WORLD_BOUND, WORLD_BOUND);
-    this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -WORLD_BOUND, WORLD_BOUND);
+    if (this.lobbyMode) {
+      const room = LOBBY_ROOMS[this.lobbyMode];
+      this.playerVel.y = Math.max(-95, this.playerVel.y - 38 * dt);
+      this.playerPos.y += this.playerVel.y * dt;
+      if (this.playerPos.y <= room.y) {
+        this.playerPos.y = room.y;
+        this.playerVel.y = 0;
+        this.playerGrounded = true;
+      } else {
+        this.playerGrounded = false;
+      }
+      const lim = room.halfSize - 2.2;
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, room.x - lim, room.x + lim);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, room.z - lim, room.z + lim);
+      this.inWater = false;
+    } else {
+      this.resolveObstacles(this.playerPos, 1.0);
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -WORLD_BOUND, WORLD_BOUND);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -WORLD_BOUND, WORLD_BOUND);
+    }
 
     // Animate character rig
     this.playerRig.root.position.copy(this.playerPos);
@@ -4743,6 +5428,9 @@ export class GameEngine {
         }
       }
     }
+    this.checkRemoteVehicleRam(st.pos, st.yaw, st.speedMph, 7.6, (s) => {
+      st.speedMph = s;
+    });
 
     this.sound.updateEngine(true, Math.abs(st.speedMph) / Math.max(200, carDef.topSpeedMph), false);
   }
@@ -4916,6 +5604,9 @@ export class GameEngine {
         }
       }
     }
+    this.checkRemoteVehicleRam(st.pos, st.yaw, st.speedMph, 5.2, (s) => {
+      st.speedMph = s;
+    });
 
     // Motorbike collisions against moving NPC traffic cars
     const bikeCarR = NPC_CAR_RADIUS + 2.2;
@@ -5054,6 +5745,9 @@ export class GameEngine {
     rig.root.position.copy(st.pos);
     rig.root.rotation.order = 'YXZ';
     rig.root.rotation.set(st.pitch, st.yaw, st.roll);
+    this.checkRemoteVehicleRam(st.pos, st.yaw, st.speedMph, 8.2, (s) => {
+      st.speedMph = s;
+    });
 
     for (const fl of rig.flames) {
       const show = (throttle > 0 && Math.abs(st.speedMph) > 60) || this.boostTimer > 0;
@@ -5791,6 +6485,14 @@ export class GameEngine {
       _camTarget.z + Math.cos(this.camYaw) * Math.cos(this.camPitch) * dist
     );
 
+    if (this.lobbyMode) {
+      const room = LOBBY_ROOMS[this.lobbyMode];
+      const pad = 1.6;
+      _camDesired.x = THREE.MathUtils.clamp(_camDesired.x, room.x - room.halfSize + pad, room.x + room.halfSize - pad);
+      _camDesired.z = THREE.MathUtils.clamp(_camDesired.z, room.z - room.halfSize + pad, room.z + room.halfSize - pad);
+      _camDesired.y = THREE.MathUtils.clamp(_camDesired.y, room.y + 1.5, room.y + room.height - 1.5);
+    }
+
     const lambda = this.mode === 'foot' && this.rightMouseDown ? 22 : this.mode === 'car' || this.mode === 'bike' ? 14 : 9;
     this.camSmoothPos.lerp(_camDesired, 1 - Math.exp(-lambda * dt));
     this.camSmoothLook.lerp(_camTarget, 1 - Math.exp(-18 * dt));
@@ -5937,10 +6639,10 @@ export class GameEngine {
         }
       }
 
-      // Player projectile collision against remote multiplayer players
+      // Player projectile collision against remote multiplayer players (no friendly fire)
       if (!p.enemy && !explode && p.life > 0 && this.remotePlayers.length > 0) {
         for (const rp of this.remotePlayers) {
-          if (!rp.alive) continue;
+          if (!rp.alive || this.isTeammate(rp)) continue;
           const r = rp.mode === 'foot' ? 3.2 : 5.4;
           const dist = Math.hypot(p.mesh.position.x - rp.x, p.mesh.position.y - (rp.y + 2.0), p.mesh.position.z - rp.z);
           if (dist <= r + p.radius + 0.6) {
@@ -6206,6 +6908,11 @@ export class GameEngine {
       playerX: ap.x,
       playerZ: ap.z,
       minimapCops: this.policeUnits.map((pu) => ({ x: pu.pos.x, z: pu.pos.z, kind: pu.kind })),
+      inLobby: this.lobbyMode !== null,
+      lobbyMode: this.lobbyMode,
+      spectating: this.spectating,
+      spectateTargetName: this.spectateTargetName,
+      vehiclesEnabled: this.vehiclesEnabled,
     });
   }
 
@@ -6255,6 +6962,143 @@ export class GameEngine {
     this.onRemoteHit = cb;
   }
 
+  public setOnRemoteRam(
+    cb: (targetId: string, damage: number, impulseX: number, impulseZ: number, kind: 'vehicle' | 'runover') => void
+  ) {
+    this.onRemoteRam = cb;
+  }
+
+  public setOnPunchInvite(cb: (targetId: string) => void) {
+    this.onPunchInvite = cb;
+  }
+
+  public setOnLocalDeath(cb: (cause: string) => void) {
+    this.onLocalDeath = cb;
+  }
+
+  public setMultiplayerContext(mode: string, myTeamId: string | null) {
+    this.mpMode = mode;
+    this.myTeamId = myTeamId;
+    const allow = mode === 'solo' || mode === 'foa' || mode === 'last_man_standing';
+    if (allow !== this.vehiclesEnabled) {
+      this.vehiclesEnabled = allow;
+      this.applyVehiclesVisibility();
+    }
+  }
+
+  public deductScore(amount: number, reason?: string) {
+    this.score = Math.max(0, this.score - amount);
+    if (reason) this.setKillFeed(`${reason} (-$${amount.toLocaleString()})`);
+    this.pushHudSnapshot();
+  }
+
+  public showNotice(text: string) {
+    this.setKillFeed(text);
+    this.pushHudSnapshot();
+  }
+
+  public triggerTeamWipe(teammate: string, cause: string) {
+    if (this.dead) return;
+    this.setKillFeed(`Team wiped! ${teammate} died while wanted`);
+    this.applyPlayerDamage(this.maxHp + 100, `Team Wiped — failed to protect wanted teammate ${teammate} (${cause})`, true);
+  }
+
+  public applyRamImpulse(ix: number, iz: number, damage: number, cause: string) {
+    if (this.dead) return;
+    if (this.mode === 'car' && this.activeCarIndex >= 0) {
+      const st = this.carStates[this.activeCarIndex];
+      st.pos.x += ix * 0.25;
+      st.pos.z += iz * 0.25;
+      st.speedMph *= 0.45;
+      this.resolveObstacles(st.pos, 4.4);
+    } else if (this.mode === 'bike' && this.activeBikeIndex >= 0) {
+      const st = this.bikeStates[this.activeBikeIndex];
+      st.pos.x += ix * 0.28;
+      st.pos.z += iz * 0.28;
+      st.speedMph *= 0.4;
+      this.resolveObstacles(st.pos, 2.2);
+    } else if (this.mode === 'foot') {
+      this.playerVel.x += ix * 0.65;
+      this.playerVel.z += iz * 0.65;
+      this.playerVel.y = Math.max(this.playerVel.y, 12);
+      this.playerGrounded = false;
+    }
+    this.screenShake = Math.max(this.screenShake, 0.75);
+    this.sound.playHit();
+    this.applyPlayerDamage(damage, cause);
+  }
+
+  public getRidingWithId(): string | null {
+    return this.ridingWithId;
+  }
+
+  private isTeammate(rp: RemotePlayerView): boolean {
+    return Boolean(this.myTeamId && rp.teamId && rp.teamId === this.myTeamId);
+  }
+
+  private getRemoteVehicleName(rp: RemotePlayerView): string {
+    if (rp.vehicleKind === 'car') return CARS[rp.vehicleIndex]?.name ?? 'Car';
+    if (rp.vehicleKind === 'bike') return MOTORBIKES[rp.vehicleIndex]?.name ?? 'Bike';
+    if (rp.vehicleKind === 'boat') return BOATS[rp.vehicleIndex]?.name ?? 'Boat';
+    if (rp.vehicleKind === 'aircraft') return AIRCRAFT[rp.vehicleIndex]?.name ?? 'Aircraft';
+    return 'Vehicle';
+  }
+
+  private getPassengerOffset(kind: 'car' | 'bike' | 'boat' | 'aircraft'): THREE.Vector3 {
+    if (kind === 'aircraft') return new THREE.Vector3(1.6, 1.4, -2.0);
+    if (kind === 'car') return new THREE.Vector3(1.5, 1.4, -0.3);
+    if (kind === 'boat') return new THREE.Vector3(1.1, 1.6, -1.8);
+    return new THREE.Vector3(0, 1.6, -1.4);
+  }
+
+  private checkRemoteVehicleRam(
+    myPos: THREE.Vector3,
+    myYaw: number,
+    mySpeedMph: number,
+    myRadius: number,
+    setMySpeed: (s: number) => void
+  ) {
+    const absSpeed = Math.abs(mySpeedMph);
+    if (absSpeed < 12 || this.remotePlayers.length === 0) return;
+    const now = performance.now();
+    for (const rp of this.remotePlayers) {
+      if (!rp.alive || this.isTeammate(rp)) continue;
+      if (rp.ridingWithId) continue; // passengers are inside driver's vehicle
+      const last = this.ramCooldowns.get(rp.id) ?? 0;
+      if (now - last < 300) continue;
+
+      const isTargetVeh = rp.vehicleKind !== null;
+      const targetRad = isTargetVeh ? 5.2 : 2.6;
+      const dx = rp.x - myPos.x;
+      const dz = rp.z - myPos.z;
+      const dy = Math.abs(rp.y - myPos.y);
+      const dist = Math.hypot(dx, dz);
+      if (dist < myRadius + targetRad && dy < 7.5) {
+        this.ramCooldowns.set(rp.id, now);
+        const nx = dist > 0.01 ? dx / dist : Math.sin(myYaw);
+        const nz = dist > 0.01 ? dz / dist : Math.cos(myYaw);
+        const knock = Math.min(120, 22 + absSpeed * 0.4);
+        if (isTargetVeh) {
+          const dmg = Math.min(100, Math.max(12, Math.round(absSpeed * 0.28)));
+          this.sound.playHit();
+          this.screenShake = Math.max(this.screenShake, Math.min(0.95, 0.3 + absSpeed / 400));
+          this.spawnBurst(_v3.set((myPos.x + rp.x) * 0.5, myPos.y + 1.8, (myPos.z + rp.z) * 0.5), 0xfbbf24, 12, 16);
+          setMySpeed(mySpeedMph * 0.45);
+          this.hitMarkerTimer = 0.25;
+          this.onRemoteRam?.(rp.id, dmg, nx * knock, nz * knock, 'vehicle');
+        } else {
+          // Run over player on foot — high speed kills!
+          const dmg = absSpeed >= 65 ? 100 : Math.max(25, Math.round(absSpeed * 1.45));
+          this.sound.playHit();
+          this.screenShake = Math.max(this.screenShake, 0.45);
+          this.spawnBurst(_v3.set(rp.x, rp.y + 2.0, rp.z), 0xef4444, 12, 14);
+          this.hitMarkerTimer = 0.28;
+          this.onRemoteRam?.(rp.id, dmg, nx * knock * 1.2, nz * knock * 1.2, 'runover');
+        }
+      }
+    }
+  }
+
   public setWeaponLock(slot: number | null) {
     this.weaponLock = slot;
     if (slot !== null && this.activeWeaponSlot !== slot) {
@@ -6264,6 +7108,47 @@ export class GameEngine {
 
   public getPlayerSyncState() {
     const p = this.getActivePosition();
+    let vehicleKind: 'car' | 'bike' | 'boat' | 'aircraft' | null = null;
+    let vehicleIndex = -1;
+    let vehicleYaw = 0;
+    let vehiclePitch = 0;
+    let vehicleRoll = 0;
+    let vehicleSpeedMph = 0;
+
+    if (this.mode === 'car' && this.activeCarIndex >= 0) {
+      const st = this.carStates[this.activeCarIndex];
+      vehicleKind = 'car';
+      vehicleIndex = this.activeCarIndex;
+      vehicleYaw = st.yaw;
+      vehiclePitch = st.pitch;
+      vehicleRoll = 0;
+      vehicleSpeedMph = st.speedMph;
+    } else if (this.mode === 'bike' && this.activeBikeIndex >= 0) {
+      const st = this.bikeStates[this.activeBikeIndex];
+      vehicleKind = 'bike';
+      vehicleIndex = this.activeBikeIndex;
+      vehicleYaw = st.yaw;
+      vehiclePitch = st.pitch;
+      vehicleRoll = st.lean;
+      vehicleSpeedMph = st.speedMph;
+    } else if (this.mode === 'boat' && this.activeBoatIndex >= 0) {
+      const st = this.boatStates[this.activeBoatIndex];
+      vehicleKind = 'boat';
+      vehicleIndex = this.activeBoatIndex;
+      vehicleYaw = st.yaw;
+      vehiclePitch = st.pitch;
+      vehicleRoll = st.roll;
+      vehicleSpeedMph = st.speedMph;
+    } else if (this.mode === 'aircraft' && this.activeAircraftIndex >= 0) {
+      const st = this.aircraftStates[this.activeAircraftIndex];
+      vehicleKind = 'aircraft';
+      vehicleIndex = this.activeAircraftIndex;
+      vehicleYaw = st.yaw;
+      vehiclePitch = st.pitch;
+      vehicleRoll = st.roll;
+      vehicleSpeedMph = st.speedMph;
+    }
+
     return {
       x: Number(p.x.toFixed(2)),
       y: Number(p.y.toFixed(2)),
@@ -6271,6 +7156,16 @@ export class GameEngine {
       yaw: Number((this.mode === 'foot' ? this.playerYaw : this.camYaw + Math.PI).toFixed(3)),
       pitch: Number(this.camPitch.toFixed(3)),
       mode: this.mode,
+      hp: Math.round(this.hp),
+      score: Math.round(this.score),
+      wantedStars: this.wantedStars,
+      vehicleKind,
+      vehicleIndex,
+      vehicleYaw: Number(vehicleYaw.toFixed(3)),
+      vehiclePitch: Number(vehiclePitch.toFixed(3)),
+      vehicleRoll: Number(vehicleRoll.toFixed(3)),
+      vehicleSpeedMph: Number(vehicleSpeedMph.toFixed(1)),
+      ridingWithId: this.ridingWithId,
     };
   }
 
@@ -6282,6 +7177,23 @@ export class GameEngine {
   public setMultiplayerHealth(hp: number, maxHp = 100) {
     this.maxHp = maxHp;
     this.hp = Math.max(0, Math.min(maxHp, hp));
+  }
+
+  private buildRemoteVehicleMesh(kind: 'car' | 'bike' | 'boat' | 'aircraft', index: number): THREE.Group {
+    if (kind === 'car') {
+      const def = CARS[index] ?? CARS[0];
+      return buildCarModel(def).root;
+    }
+    if (kind === 'bike') {
+      const def = MOTORBIKES[index] ?? MOTORBIKES[0];
+      return buildBikeModel(def).root;
+    }
+    if (kind === 'boat') {
+      const def = BOATS[index] ?? BOATS[0];
+      return buildBoatModel(def).root;
+    }
+    const def = AIRCRAFT[index] ?? AIRCRAFT[0];
+    return buildAircraftModel(def).root;
   }
 
   public setRemotePlayers(
@@ -6309,13 +7221,19 @@ export class GameEngine {
     // Create/update entries
     for (const rp of players) {
       let entry = this.remoteEntries.get(rp.id);
+      const mate = this.isTeammate(rp);
+      const tagColor = mate ? '#22c55e' : rp.role === 'prop' ? '#a855f7' : rp.color;
       if (!entry) {
         const root = new THREE.Group();
         const charIdx = Math.abs(rp.username.split('').reduce((a, c) => a + c.charCodeAt(0), 0)) % CHARACTERS.length;
         const charRig = buildCharacterModel(CHARACTERS[charIdx]);
         root.add(charRig.root);
-        const tagKey = `${rp.username}|${rp.hp}|${rp.role}`;
-        const tagSprite = this.makeNameTagSprite(rp.username, rp.hp, rp.role === 'prop' ? '#a855f7' : rp.color);
+        const tagKey = `${rp.username}|${rp.hp}|${rp.role}|${mate}|${rp.wantedStars}|${rp.vehicleKind}`;
+        const tagSprite = this.makeNameTagSprite(
+          `${mate ? '[TEAM] ' : ''}${rp.username}${rp.wantedStars > 0 ? ` ★${rp.wantedStars}` : ''}`,
+          rp.hp,
+          tagColor
+        );
         tagSprite.position.set(0, 5.2, 0);
         root.add(tagSprite);
         root.position.set(rp.x, rp.y, rp.z);
@@ -6325,37 +7243,68 @@ export class GameEngine {
           charRig,
           propMesh: null,
           propKind: null,
+          vehicleMesh: null,
+          vehicleKey: null,
           tagSprite,
           tagKey,
           targetPos: new THREE.Vector3(rp.x, rp.y, rp.z),
           targetYaw: rp.yaw,
+          targetVehiclePitch: rp.vehiclePitch,
+          targetVehicleYaw: rp.vehicleYaw,
+          targetVehicleRoll: rp.vehicleRoll,
           color: rp.color,
         };
         this.remoteEntries.set(rp.id, entry);
       }
       entry.targetPos.set(rp.x, rp.y, rp.z);
       entry.targetYaw = rp.yaw;
+      entry.targetVehiclePitch = rp.vehiclePitch;
+      entry.targetVehicleYaw = rp.vehicleYaw;
+      entry.targetVehicleRoll = rp.vehicleRoll;
       entry.root.visible = rp.alive;
 
       const isProp = rp.role === 'prop';
-      entry.charRig.root.visible = !isProp;
-      entry.tagSprite.visible = !isProp; // Disguised props hide their floating nametag!
-      if (isProp) {
-        if (entry.propKind !== rp.propKind || !entry.propMesh) {
-          if (entry.propMesh) entry.root.remove(entry.propMesh);
-          entry.propMesh = this.buildPropDisguiseMesh(rp.propKind);
-          entry.propKind = rp.propKind;
-          entry.root.add(entry.propMesh);
+      const inVehicle = Boolean(rp.vehicleKind && !rp.ridingWithId && !isProp);
+
+      if (inVehicle && rp.vehicleKind) {
+        const vKey = `${rp.vehicleKind}:${rp.vehicleIndex}`;
+        if (entry.vehicleKey !== vKey || !entry.vehicleMesh) {
+          if (entry.vehicleMesh) entry.root.remove(entry.vehicleMesh);
+          entry.vehicleMesh = this.buildRemoteVehicleMesh(rp.vehicleKind, rp.vehicleIndex);
+          entry.vehicleKey = vKey;
+          entry.root.add(entry.vehicleMesh);
         }
-        entry.propMesh.visible = true;
-      } else if (entry.propMesh) {
-        entry.propMesh.visible = false;
+        entry.vehicleMesh.visible = true;
+        entry.charRig.root.visible = false;
+        if (entry.propMesh) entry.propMesh.visible = false;
+        entry.tagSprite.position.set(0, rp.vehicleKind === 'aircraft' ? 10 : 6.8, 0);
+        entry.tagSprite.visible = true;
+      } else {
+        if (entry.vehicleMesh) entry.vehicleMesh.visible = false;
+        entry.charRig.root.visible = !isProp && !rp.ridingWithId;
+        entry.tagSprite.position.set(0, 5.2, 0);
+        entry.tagSprite.visible = !isProp && !rp.ridingWithId;
+        if (isProp) {
+          if (entry.propKind !== rp.propKind || !entry.propMesh) {
+            if (entry.propMesh) entry.root.remove(entry.propMesh);
+            entry.propMesh = this.buildPropDisguiseMesh(rp.propKind);
+            entry.propKind = rp.propKind;
+            entry.root.add(entry.propMesh);
+          }
+          entry.propMesh.visible = true;
+        } else if (entry.propMesh) {
+          entry.propMesh.visible = false;
+        }
       }
 
-      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}`;
+      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}|${mate}|${rp.wantedStars}|${rp.vehicleKind}`;
       if (!isProp && nextTagKey !== entry.tagKey) {
         entry.tagKey = nextTagKey;
-        const nextSprite = this.makeNameTagSprite(rp.username, Math.round(rp.hp), rp.color);
+        const nextSprite = this.makeNameTagSprite(
+          `${mate ? '[TEAM] ' : ''}${rp.username}${rp.wantedStars > 0 ? ` ★${rp.wantedStars}` : ''}`,
+          Math.round(rp.hp),
+          tagColor
+        );
         (entry.tagSprite.material as THREE.SpriteMaterial).map?.dispose();
         (entry.tagSprite.material as THREE.SpriteMaterial).map = (nextSprite.material as THREE.SpriteMaterial).map;
         entry.tagSprite.material.needsUpdate = true;
@@ -6454,10 +7403,16 @@ export class GameEngine {
   }
 
   private updateMultiplayerVisuals(dt: number) {
+    this.punchInviteCooldown = Math.max(0, this.punchInviteCooldown - dt);
     const alpha = Math.min(1, dt * 14);
     for (const entry of this.remoteEntries.values()) {
       entry.root.position.lerp(entry.targetPos, alpha);
-      entry.root.rotation.y = entry.targetYaw;
+      if (entry.vehicleMesh && entry.vehicleMesh.visible) {
+        entry.root.rotation.order = 'YXZ';
+        entry.root.rotation.set(entry.targetVehiclePitch, entry.targetVehicleYaw, entry.targetVehicleRoll);
+      } else {
+        entry.root.rotation.set(0, entry.targetYaw, 0);
+      }
     }
 
     // Own local Prop Hunt disguise when playing as a Prop

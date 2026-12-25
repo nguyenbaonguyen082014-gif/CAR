@@ -10,6 +10,9 @@ import {
   MultiplayerSnapshot,
   PropDisguiseKind,
   RemotePlayerView,
+  TeamInfo,
+  TeamInvite,
+  ZoneId,
 } from './game/types';
 import { UTILITIES } from './game/data';
 
@@ -68,13 +71,18 @@ const INITIAL_HUD: HudSnapshot = {
   playerX: 0,
   playerZ: 42,
   minimapCops: [],
+  inLobby: false,
+  lobbyMode: null,
+  spectating: false,
+  spectateTargetName: null,
+  vehiclesEnabled: true,
 };
 
 const INITIAL_MP: MultiplayerSnapshot = {
   connected: false,
   inMatch: false,
   mode: 'foa',
-  roomId: 'main',
+  roomId: 'freeway',
   status: 'lobby',
   roundTimer: 180,
   winner: null,
@@ -84,7 +92,13 @@ const INITIAL_MP: MultiplayerSnapshot = {
   myRole: 'fighter',
   myPropKind: 'crate',
   myId: null,
+  myTeam: null,
+  pendingInvite: null,
+  ridingWithId: null,
+  ridingDriverName: null,
+  ridingVehicleName: null,
   players: [],
+  counts: {},
 };
 
 export default function App() {
@@ -93,6 +107,9 @@ export default function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const myIdRef = useRef<string | null>(null);
   const inMatchRef = useRef(false);
+  const mpModeRef = useRef<MultiplayerMode>('foa');
+  const lastJoinRef = useRef<{ mode: MultiplayerMode; roomId: string } | null>(null);
+  const intentionalCloseRef = useRef(false);
 
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
@@ -101,6 +118,7 @@ export default function App() {
 
   const clearEngineMultiplayer = useCallback(() => {
     engineRef.current?.setWeaponLock(null);
+    engineRef.current?.setMultiplayerContext('solo', null);
     engineRef.current?.setRemotePlayers(
       [],
       { active: false, x: 0, z: 0, radius: 9000 },
@@ -120,6 +138,24 @@ export default function App() {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current) {
         ws.send(JSON.stringify({ type: 'hit', targetId, damage, weapon }));
+      }
+    });
+    engine.setOnRemoteRam((targetId, damage, impulseX, impulseZ, kind) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current) {
+        ws.send(JSON.stringify({ type: 'ram', targetId, damage, impulseX, impulseZ, kind }));
+      }
+    });
+    engine.setOnPunchInvite((targetId) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current) {
+        ws.send(JSON.stringify({ type: 'team_invite', targetId }));
+      }
+    });
+    engine.setOnLocalDeath((cause) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current) {
+        ws.send(JSON.stringify({ type: 'died', cause }));
       }
     });
     engineRef.current = engine;
@@ -143,108 +179,227 @@ export default function App() {
       return;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
+    // Open authenticated WebSocket with AFK-safe keepalive & seamless auto-reconnect
+    intentionalCloseRef.current = false;
+    let activeWs: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let disposed = false;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', token: authUser.token }));
-    };
+    const connectWs = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      activeWs = ws;
+      wsRef.current = ws;
 
-    ws.onmessage = (event) => {
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(String(event.data));
-      } catch {
-        return;
-      }
-      const type = String(msg.type || '');
-      if (type === 'authed') {
-        setMp((prev) => ({ ...prev, connected: true }));
-      } else if (type === 'joined') {
-        const id = String(msg.id || '');
-        const mode = String(msg.mode || 'foa') as MultiplayerMode;
-        myIdRef.current = id;
-        inMatchRef.current = true;
-        engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
-        setMp((prev) => ({
-          ...prev,
-          inMatch: true,
-          myId: id,
-          mode,
-          roomId: String(msg.roomId || 'main'),
-          myRole: (msg.role as 'fighter' | 'hunter' | 'prop') || 'fighter',
-          myPropKind: (msg.propKind as PropDisguiseKind) || 'crate',
-        }));
-      } else if (type === 'left') {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'auth', token: authUser.token }));
+      };
+
+      ws.onmessage = (event) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(event.data));
+        } catch {
+          return;
+        }
+        const type = String(msg.type || '');
+        if (type === 'keepalive' || type === 'heartbeat_ack') {
+          return;
+        }
+        if (type === 'authed') {
+          setMp((prev) => ({ ...prev, connected: true }));
+          // If we reconnected after a proxy blip while AFK, seamlessly rejoin the same room!
+          if (lastJoinRef.current && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'join', mode: lastJoinRef.current.mode, roomId: lastJoinRef.current.roomId }));
+          }
+        } else if (type === 'counts') {
+          const counts = msg.counts && typeof msg.counts === 'object' ? (msg.counts as Record<string, number>) : {};
+          setMp((prev) => ({ ...prev, counts }));
+        } else if (type === 'notice') {
+          const text = String(msg.text || '');
+          if (text) engineRef.current?.showNotice(text);
+        } else if (type === 'score_deduct') {
+          const amount = Number(msg.amount || 0);
+          const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+          if (amount > 0) engineRef.current?.deductScore(amount, reason);
+        } else if (type === 'team_invite') {
+          const invite: TeamInvite = {
+            teamId: String(msg.teamId || ''),
+            teamName: String(msg.teamName || 'Team'),
+            fromId: String(msg.fromId || ''),
+            fromUsername: String(msg.fromUsername || 'Player'),
+          };
+          setMp((prev) => ({ ...prev, pendingInvite: invite }));
+          engineRef.current?.showNotice(`${invite.fromUsername} punched you to join "${invite.teamName}"!`);
+        } else if (type === 'team_wiped') {
+          engineRef.current?.triggerTeamWipe(String(msg.teammate || 'Teammate'), String(msg.cause || 'Killed while wanted'));
+        } else if (type === 'rammed') {
+          engineRef.current?.applyRamImpulse(
+            Number(msg.impulseX || 0),
+            Number(msg.impulseZ || 0),
+            Number(msg.damage || 20),
+            String(msg.cause || 'Rammed by Vehicle')
+          );
+        } else if (type === 'joined') {
+          const id = String(msg.id || '');
+          const mode = String(msg.mode || 'foa') as MultiplayerMode;
+          const roomId = String(msg.roomId || (mode === 'foa' ? 'freeway' : 'lobby'));
+          const status = (msg.status as 'lobby' | 'active' | 'ended') || (mode === 'foa' ? 'active' : 'lobby');
+          myIdRef.current = id;
+          inMatchRef.current = true;
+          mpModeRef.current = mode;
+          lastJoinRef.current = { mode, roomId };
+          engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
+          engineRef.current?.setMultiplayerContext(mode, null);
+          if (status === 'lobby') {
+            engineRef.current?.enterLobby(mode);
+          }
+          setMp((prev) => ({
+            ...prev,
+            inMatch: true,
+            myId: id,
+            mode,
+            status,
+            myTeam: null,
+            pendingInvite: null,
+            roomId,
+            myRole: (msg.role as 'fighter' | 'hunter' | 'prop') || 'fighter',
+            myPropKind: (msg.propKind as PropDisguiseKind) || 'crate',
+          }));
+        } else if (type === 'match_started') {
+          const mode = String(msg.mode || 'foa') as MultiplayerMode;
+          mpModeRef.current = mode;
+          engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
+          engineRef.current?.setMultiplayerContext(mode, null);
+          if (typeof msg.spawnX === 'number' && typeof msg.spawnZ === 'number') {
+            engineRef.current?.spawnAt(msg.spawnX, msg.spawnZ, typeof msg.spawnZone === 'string' ? (msg.spawnZone as ZoneId) : undefined);
+          } else {
+            engineRef.current?.exitLobby('freeway');
+            engineRef.current?.startGame();
+          }
+          setMp((prev) => ({
+            ...prev,
+            mode,
+            status: 'active',
+            myRole: (msg.role as 'fighter' | 'hunter' | 'prop') || prev.myRole,
+            myPropKind: (msg.propKind as PropDisguiseKind) || prev.myPropKind,
+          }));
+        } else if (type === 'left') {
+          myIdRef.current = null;
+          inMatchRef.current = false;
+          lastJoinRef.current = null;
+          engineRef.current?.exitLobby();
+          setMp((prev) => ({
+            ...prev,
+            inMatch: false,
+            myId: null,
+            myTeam: null,
+            pendingInvite: null,
+            ridingWithId: null,
+            ridingDriverName: null,
+            ridingVehicleName: null,
+            players: [],
+            winner: null,
+            status: 'lobby',
+          }));
+          clearEngineMultiplayer();
+        } else if (type === 'state') {
+          const players = (Array.isArray(msg.players) ? msg.players : []) as RemotePlayerView[];
+          const teams = (Array.isArray(msg.teams) ? msg.teams : []) as TeamInfo[];
+          const me = players.find((p) => p.id === myIdRef.current);
+          const mode = String(msg.mode || 'foa') as MultiplayerMode;
+          const status = (msg.status as 'lobby' | 'active' | 'ended') || 'lobby';
+          const stormX = Number(msg.stormX || 0);
+          const stormZ = Number(msg.stormZ || 0);
+          const stormRadius = Number(msg.stormRadius || 9000);
+          const myRole = me?.role ?? 'fighter';
+          const myPropKind = me?.propKind ?? 'crate';
+          const myTeam = me?.teamId ? teams.find((t) => t.id === me.teamId) ?? null : null;
+          const ridingId = engineRef.current?.getRidingWithId() ?? null;
+          const driver = ridingId ? players.find((p) => p.id === ridingId) : null;
+          mpModeRef.current = mode;
+
+          setMp((prev) => ({
+            ...prev,
+            inMatch: inMatchRef.current,
+            mode,
+            roomId: String(msg.roomId || prev.roomId),
+            status,
+            roundTimer: Number(msg.roundTimer || 0),
+            winner: typeof msg.winner === 'string' ? msg.winner : null,
+            stormX,
+            stormZ,
+            stormRadius,
+            myRole,
+            myPropKind,
+            myTeam,
+            ridingWithId: ridingId,
+            ridingDriverName: driver?.username ?? null,
+            ridingVehicleName: driver?.vehicleKind ?? null,
+            players,
+          }));
+
+          const others = players.filter((p) => p.id !== myIdRef.current);
+          engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
+          engineRef.current?.setMultiplayerContext(mode, myTeam?.id ?? null);
+          engineRef.current?.setRemotePlayers(
+            others,
+            { active: mode === 'battle_royale' && status === 'active', x: stormX, z: stormZ, radius: stormRadius },
+            myRole,
+            myRole === 'prop' ? myPropKind : null
+          );
+        } else if (type === 'damaged') {
+          const amount = Number(msg.amount || 0);
+          const cause = String(msg.cause || 'Multiplayer Hit');
+          engineRef.current?.applyExternalDamage(amount, cause);
+        } else if (type === 'respawn') {
+          engineRef.current?.respawnPlayer(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
         myIdRef.current = null;
         inMatchRef.current = false;
-        setMp((prev) => ({ ...prev, inMatch: false, myId: null, players: [], winner: null }));
-        clearEngineMultiplayer();
-      } else if (type === 'state') {
-        const players = (Array.isArray(msg.players) ? msg.players : []) as RemotePlayerView[];
-        const me = players.find((p) => p.id === myIdRef.current);
-        const mode = String(msg.mode || 'foa') as MultiplayerMode;
-        const status = (msg.status as 'lobby' | 'active' | 'ended') || 'lobby';
-        const stormX = Number(msg.stormX || 0);
-        const stormZ = Number(msg.stormZ || 0);
-        const stormRadius = Number(msg.stormRadius || 9000);
-        const myRole = me?.role ?? 'fighter';
-        const myPropKind = me?.propKind ?? 'crate';
-
-        setMp((prev) => ({
-          ...prev,
-          inMatch: inMatchRef.current,
-          mode,
-          roomId: String(msg.roomId || prev.roomId),
-          status,
-          roundTimer: Number(msg.roundTimer || 0),
-          winner: typeof msg.winner === 'string' ? msg.winner : null,
-          stormX,
-          stormZ,
-          stormRadius,
-          myRole,
-          myPropKind,
-          players,
-        }));
-
-        const others = players.filter((p) => p.id !== myIdRef.current);
-        engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
-        engineRef.current?.setRemotePlayers(
-          others,
-          { active: mode === 'battle_royale' && status === 'active', x: stormX, z: stormZ, radius: stormRadius },
-          myRole,
-          myRole === 'prop' ? myPropKind : null
-        );
-      } else if (type === 'damaged') {
-        const amount = Number(msg.amount || 0);
-        const cause = String(msg.cause || 'Multiplayer Hit');
-        engineRef.current?.applyExternalDamage(amount, cause);
-      } else if (type === 'respawn') {
-        engineRef.current?.respawnPlayer(false);
-      }
+        setMp((prev) => ({ ...prev, connected: false }));
+        if (!intentionalCloseRef.current && !disposed) {
+          // Transparent reconnect so AFK players stay in their room across proxy blips
+          reconnectTimer = window.setTimeout(connectWs, 1500);
+        } else {
+          setMp((prev) => ({ ...prev, inMatch: false, myId: null, myTeam: null, pendingInvite: null, players: [], counts: {} }));
+          clearEngineMultiplayer();
+        }
+      };
     };
 
-    ws.onclose = () => {
-      if (wsRef.current === ws) {
-        wsRef.current = null;
-      }
-      myIdRef.current = null;
-      inMatchRef.current = false;
-      setMp((prev) => ({ ...prev, connected: false, inMatch: false, myId: null, players: [] }));
-      clearEngineMultiplayer();
-    };
+    connectWs();
 
     const syncTimer = window.setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN && inMatchRef.current && engineRef.current) {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current && engineRef.current) {
         const st = engineRef.current.getPlayerSyncState();
         ws.send(JSON.stringify({ type: 'sync', ...st }));
       }
     }, 66);
 
+    // Lightweight heartbeat every 10s (even when AFK / tab hidden) so server & proxy never drop the player
+    const heartbeatTimer = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'heartbeat', afk: document.hidden }));
+      }
+    }, 10000);
+
     return () => {
+      disposed = true;
+      intentionalCloseRef.current = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.clearInterval(syncTimer);
-      ws.close();
+      window.clearInterval(heartbeatTimer);
+      if (activeWs) activeWs.close();
     };
   }, [authUser, clearEngineMultiplayer]);
 
@@ -260,17 +415,23 @@ export default function App() {
     setAuthUser(null);
   };
 
-  const handleJoinRoom = (mode: MultiplayerMode, roomId: string) => {
+  const handleJoinRoom = (mode: MultiplayerMode, roomId: string, teleportZone?: ZoneId) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'join', mode, roomId }));
     }
+    if (teleportZone) {
+      engineRef.current?.teleportToZone(teleportZone);
+    }
   };
 
   const handleLeaveRoom = () => {
+    lastJoinRef.current = null;
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'leave' }));
+    } else {
+      engineRef.current?.exitLobby();
     }
   };
 
@@ -288,6 +449,57 @@ export default function App() {
     }
   };
 
+  const handleCreateTeam = (name: string) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'team_create', name }));
+    }
+  };
+
+  const handleLeaveTeam = () => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'team_leave' }));
+    }
+  };
+
+  const handleRespondTeamInvite = (teamId: string, accept: boolean) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'team_respond', teamId, accept }));
+    }
+    setMp((prev) => ({ ...prev, pendingInvite: null }));
+  };
+
+  // Start screen flow actions
+  const handleStartSingleplayer = (zone: ZoneId) => {
+    if (inMatchRef.current) {
+      handleLeaveRoom();
+    }
+    engineRef.current?.startGame();
+    engineRef.current?.teleportToZone(zone);
+  };
+
+  const handleSelectMultiplayerMode = (mode: MultiplayerMode) => {
+    // Non-FFA games place everyone who chose that game into its own off-map lobby room
+    engineRef.current?.enterLobby(mode);
+    handleJoinRoom(mode, 'lobby');
+  };
+
+  const handleJoinFfaMap = (zone: ZoneId) => {
+    // Each FFA map acts as its own server — teleport straight there with others who chose that map
+    engineRef.current?.startGame();
+    handleJoinRoom('foa', zone, zone);
+  };
+
+  const handleTeleportInGame = (zone: ZoneId) => {
+    engineRef.current?.teleportToZone(zone);
+    // Keep FFA players synced with the server for the map they travel to
+    if (inMatchRef.current && mpModeRef.current === 'foa') {
+      handleJoinRoom('foa', zone);
+    }
+  };
+
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0b1017]">
       <div ref={mountRef} className="w-full h-full" />
@@ -298,7 +510,7 @@ export default function App() {
           <GameHud
             hud={hud}
             onStart={() => engineRef.current?.startGame()}
-            onTeleport={(z) => engineRef.current?.teleportToZone(z)}
+            onTeleport={handleTeleportInGame}
             onSelectCharacter={(i) => engineRef.current?.selectCharacter(i)}
             onSelectCar={(i) => engineRef.current?.selectCar(i, true)}
             onSelectBike={(i) => engineRef.current?.selectBike(i, true)}
@@ -317,10 +529,20 @@ export default function App() {
             onSignOut={() => void handleSignOut()}
             multiplayer={mp}
             onToggleMultiplayer={() => setMpOpen((v) => !v)}
+            onStartSingleplayer={handleStartSingleplayer}
+            onSelectMultiplayerMode={handleSelectMultiplayerMode}
+            onJoinFfaMap={handleJoinFfaMap}
+            onStartLobbyMatch={handleStartMatch}
+            onLeaveLobby={handleLeaveRoom}
+            onCreateTeam={handleCreateTeam}
+            onLeaveTeam={handleLeaveTeam}
+            onRespondTeamInvite={handleRespondTeamInvite}
+            onCycleSpectate={() => engineRef.current?.cycleSpectateTarget()}
           />
-          {mpOpen && (
+          {mpOpen && hud.started && !hud.inLobby && (
             <MultiplayerPanel
               snapshot={mp}
+              currentZone={hud.zone}
               onClose={() => setMpOpen(false)}
               onJoin={handleJoinRoom}
               onLeave={handleLeaveRoom}

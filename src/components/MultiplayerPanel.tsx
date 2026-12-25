@@ -10,12 +10,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { MultiplayerMode, MultiplayerSnapshot, PropDisguiseKind } from '../game/types';
+import { ZONES } from '../game/data';
+import { MultiplayerMode, MultiplayerSnapshot, PropDisguiseKind, ZoneId } from '../game/types';
 
 interface MultiplayerPanelProps {
   snapshot: MultiplayerSnapshot;
+  currentZone: ZoneId;
   onClose: () => void;
-  onJoin: (mode: MultiplayerMode, roomId: string) => void;
+  onJoin: (mode: MultiplayerMode, roomId: string, teleportZone?: ZoneId) => void;
   onLeave: () => void;
   onStartMatch: () => void;
   onSelectProp: (prop: PropDisguiseKind) => void;
@@ -28,7 +30,7 @@ const MODES: Array<{
   icon: React.FC<{ className?: string }>;
   color: string;
 }> = [
-  { id: 'foa', name: 'FOA', desc: 'Free-for-all chaos · instant respawn', icon: Flame, color: 'text-amber-400' },
+  { id: 'foa', name: 'FFA', desc: 'Free-for-all · each map is its own server', icon: Flame, color: 'text-amber-400' },
   { id: 'battle_royale', name: 'Battle Royale', desc: 'Shrinking storm circle · 1 life', icon: ShieldAlert, color: 'text-purple-400' },
   { id: 'last_man_standing', name: 'Last Man Standing', desc: 'No storm · last survivor wins', icon: Crown, color: 'text-emerald-400' },
   { id: 'sniper_wars', name: 'Sniper Wars', desc: 'Sniper rifles locked · high damage', icon: Crosshair, color: 'text-sky-400' },
@@ -46,6 +48,7 @@ const PROPS: Array<{ id: PropDisguiseKind; label: string }> = [
 
 export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
   snapshot,
+  currentZone,
   onClose,
   onJoin,
   onLeave,
@@ -53,7 +56,7 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
   onSelectProp,
 }) => {
   const [selectedMode, setSelectedMode] = useState<MultiplayerMode>(snapshot.mode);
-  const [roomInput, setRoomInput] = useState(snapshot.roomId || 'main');
+  const [selectedMap, setSelectedMap] = useState<ZoneId>(currentZone);
 
   const sortedPlayers = [...snapshot.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
   const aliveCount = snapshot.players.filter((p) => p.alive).length;
@@ -101,31 +104,64 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
         })}
       </div>
 
-      {/* Room Controls */}
-      <div className="flex items-center gap-2 mb-3">
-        <input
-          type="text"
-          value={roomInput}
-          onChange={(e) => setRoomInput(e.target.value)}
-          placeholder="Room (e.g. main)"
-          maxLength={20}
-          className="flex-1 rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
-        />
-        <button
-          onClick={() => onJoin(selectedMode, roomInput.trim() || 'main')}
-          className="cursor-pointer rounded-lg bg-amber-500 hover:bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 whitespace-nowrap"
-        >
-          {snapshot.inMatch ? 'Switch' : 'Join'}
-        </button>
-        {snapshot.inMatch && (
+      {/* Room / Map Server Controls */}
+      {selectedMode === 'foa' ? (
+        <div className="mb-3 space-y-2">
+          <div className="text-[11px] font-semibold text-slate-300">Pick FFA Map Server</div>
+          <div className="grid grid-cols-3 gap-1">
+            {ZONES.map((z) => {
+              const cnt = snapshot.counts[`foa:${z.id}`] ?? 0;
+              return (
+                <button
+                  key={z.id}
+                  onClick={() => setSelectedMap(z.id)}
+                  className={`cursor-pointer rounded-md border px-2 py-1.5 text-[10px] font-medium truncate flex items-center justify-between gap-1 ${
+                    selectedMap === z.id
+                      ? 'border-amber-400 bg-amber-500/20 text-white'
+                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  <span className="truncate">{z.name.replace(' Island', '')}</span>
+                  <span className="font-mono text-emerald-300">{cnt}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => onJoin('foa', selectedMap, selectedMap)}
+              className="flex-1 cursor-pointer rounded-lg bg-amber-500 hover:bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 whitespace-nowrap"
+            >
+              Join {ZONES.find((z) => z.id === selectedMap)?.name ?? selectedMap} Server
+            </button>
+            {snapshot.inMatch && (
+              <button
+                onClick={onLeave}
+                className="cursor-pointer rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-3 py-2 text-xs font-semibold text-rose-200"
+              >
+                Leave
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2 mb-3">
           <button
-            onClick={onLeave}
-            className="cursor-pointer rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-3 py-2 text-xs font-semibold text-rose-200"
+            onClick={() => onJoin(selectedMode, 'lobby')}
+            className="flex-1 cursor-pointer rounded-lg bg-amber-500 hover:bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 whitespace-nowrap"
           >
-            Leave
+            Join {MODES.find((m) => m.id === selectedMode)?.name} Lobby ({snapshot.counts[`${selectedMode}:lobby`] ?? 0})
           </button>
-        )}
-      </div>
+          {snapshot.inMatch && (
+            <button
+              onClick={onLeave}
+              className="cursor-pointer rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-3 py-2 text-xs font-semibold text-rose-200"
+            >
+              Leave
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Active Room Info */}
       {snapshot.inMatch && (

@@ -1,27 +1,33 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   Bike,
   Car,
   ChevronDown,
   ChevronUp,
   Crosshair,
+  Crown,
   Eye,
+  Flame,
   LogOut,
   MapPin,
   Plane,
+  Play,
   RotateCcw,
   Shield,
+  ShieldAlert,
   Ship,
   Skull,
   Star,
   Swords,
+  User as UserIcon,
   Users,
   Volume2,
   VolumeX,
   Zap,
 } from 'lucide-react';
-import { AIRCRAFT, BOATS, CARS, CHARACTERS, MOTORBIKES, UTILITIES, WEAPONS, ZONES } from '../game/data';
-import { DrawerTab, HudSnapshot, MultiplayerSnapshot, ZoneId } from '../game/types';
+import { AIRCRAFT, BOATS, CARS, CHARACTERS, LOBBY_ROOMS, MOTORBIKES, UTILITIES, WEAPONS, ZONES } from '../game/data';
+import { DrawerTab, HudSnapshot, MultiplayerMode, MultiplayerSnapshot, ZoneId } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -45,7 +51,32 @@ interface GameHudProps {
   onSignOut: () => void;
   multiplayer: MultiplayerSnapshot;
   onToggleMultiplayer: () => void;
+  onStartSingleplayer: (zone: ZoneId) => void;
+  onSelectMultiplayerMode: (mode: MultiplayerMode) => void;
+  onJoinFfaMap: (zone: ZoneId) => void;
+  onStartLobbyMatch: () => void;
+  onLeaveLobby: () => void;
+  onCreateTeam: (name: string) => void;
+  onLeaveTeam: () => void;
+  onRespondTeamInvite: (teamId: string, accept: boolean) => void;
+  onCycleSpectate: () => void;
 }
+
+type StartMenuStep = 'root' | 'sp_map' | 'mp_modes' | 'ffa_map' | 'mp_lobby';
+
+const MP_MENU_MODES: Array<{
+  id: MultiplayerMode;
+  name: string;
+  desc: string;
+  icon: React.FC<{ className?: string }>;
+  color: string;
+}> = [
+  { id: 'foa', name: 'FFA', desc: 'Free-for-all · each map is its own server', icon: Flame, color: 'text-amber-400' },
+  { id: 'battle_royale', name: 'Battle Royale', desc: 'Shrinking storm circle · lobby match', icon: ShieldAlert, color: 'text-purple-400' },
+  { id: 'last_man_standing', name: 'Last Man Standing', desc: '1 life · lobby match', icon: Crown, color: 'text-emerald-400' },
+  { id: 'sniper_wars', name: 'Sniper Wars', desc: 'Snipers only · lobby match', icon: Crosshair, color: 'text-sky-400' },
+  { id: 'prop_hunt', name: 'Prop Hunt', desc: 'Disguise vs hunters · lobby match', icon: Eye, color: 'text-rose-400' },
+];
 
 function hexToCss(hex: number): string {
   return `#${hex.toString(16).padStart(6, '0')}`;
@@ -73,9 +104,34 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSignOut,
   multiplayer,
   onToggleMultiplayer,
+  onStartSingleplayer,
+  onSelectMultiplayerMode,
+  onJoinFfaMap,
+  onStartLobbyMatch,
+  onLeaveLobby,
+  onCreateTeam,
+  onLeaveTeam,
+  onRespondTeamInvite,
+  onCycleSpectate,
 }) => {
   const [drawer, setDrawer] = useState<DrawerTab>('none');
   const [hudHidden, setHudHidden] = useState(false);
+  const [menuStep, setMenuStep] = useState<StartMenuStep>('root');
+  const [creatingTeam, setCreatingTeam] = useState(false);
+  const [teamNameDraft, setTeamNameDraft] = useState('');
+
+  useEffect(() => {
+    // Keep lobby step in sync if server places us into a non-FFA lobby before match start
+    if (!hud.started && multiplayer.inMatch && multiplayer.mode !== 'foa' && multiplayer.status === 'lobby') {
+      setMenuStep('mp_lobby');
+    }
+  }, [hud.started, multiplayer.inMatch, multiplayer.mode, multiplayer.status]);
+
+  useEffect(() => {
+    if (!hud.vehiclesEnabled && (drawer === 'cars' || drawer === 'bikes' || drawer === 'boats' || drawer === 'aircraft')) {
+      setDrawer('none');
+    }
+  }, [hud.vehiclesEnabled, drawer]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -101,9 +157,17 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   // Start Overlay over live sunlit 3D scene
   if (!hud.started) {
+    const ffaTotalPlayers = ZONES.reduce((sum, z) => sum + (multiplayer.counts[`foa:${z.id}`] ?? 0), 0);
+    const activeLobbyMode = MP_MENU_MODES.find((m) => m.id === multiplayer.mode) ?? MP_MENU_MODES[1];
+    const modeCountFor = (modeId: MultiplayerMode) => {
+      if (modeId === 'foa') return ffaTotalPlayers;
+      return multiplayer.counts[`${modeId}:lobby`] ?? 0;
+    };
+
     return (
-      <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 md:p-10 bg-gradient-to-t from-[#090e16]/85 via-transparent to-[#090e16]/45">
-        <div className="flex items-center justify-between">
+      <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 md:p-10 bg-gradient-to-r from-[#090e16]/88 via-[#090e16]/35 to-transparent">
+        {/* Header Row */}
+        <div className="flex items-start justify-between gap-4">
           <div className="pointer-events-auto">
             <h1
               className="text-3xl md:text-5xl font-bold tracking-tight text-white"
@@ -111,39 +175,411 @@ export const GameHud: React.FC<GameHudProps> = ({
             >
               Apex Proving Grounds
             </h1>
-            <p className="mt-1 text-sm text-slate-200/90 max-w-2xl">
-              9 ocean-ringed islands · 8 2× hypercars · 10 motorbikes · 5 boats · 5 multiplayer modes
+            <p className="mt-1 text-sm text-slate-200/90 max-w-xl">
+              9 ocean-ringed islands · 8 hypercars · 10 motorbikes · 5 boats · 5 multiplayer modes
             </p>
+          </div>
+          <div className="pointer-events-auto flex items-center gap-2.5 rounded-lg bg-[#0c121b]/88 border border-white/15 px-3 py-2 text-xs">
+            <span className="font-semibold text-amber-300 truncate max-w-[140px]">{username}</span>
+            <button
+              onClick={onSignOut}
+              className="cursor-pointer inline-flex items-center gap-1 text-slate-300 hover:text-rose-400 transition-colors"
+              title="Sign Out"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 max-w-2xl text-xs text-slate-200">
-            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2.5">
+        {/* Left-Aligned Menu / Map Server Picker / Multiplayer Lobby */}
+        <div className="pointer-events-auto my-auto py-4 max-w-md w-full">
+          {menuStep === 'root' && (
+            <div className="flex flex-col gap-3 max-w-xs">
+              <button
+                onClick={() => setMenuStep('sp_map')}
+                className="cursor-pointer flex items-center justify-between gap-3 rounded-xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] px-6 py-4 text-left text-lg font-bold text-slate-950 transition-all shadow-lg"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                <span className="flex items-center gap-3">
+                  <UserIcon className="w-5 h-5" />
+                  Singleplayer
+                </span>
+                <span className="text-xs font-semibold opacity-80">9 Maps</span>
+              </button>
+              <button
+                onClick={() => setMenuStep('mp_modes')}
+                className="cursor-pointer flex items-center justify-between gap-3 rounded-xl border border-white/25 bg-[#0c121b]/90 hover:bg-[#162030]/95 active:scale-[0.98] px-6 py-4 text-left text-lg font-bold text-white transition-all shadow-lg"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                <span className="flex items-center gap-3">
+                  <Swords className="w-5 h-5 text-amber-400" />
+                  Multiplayer
+                </span>
+                <span className="text-xs font-semibold text-amber-300">5 Modes</span>
+              </button>
+            </div>
+          )}
+
+          {menuStep === 'sp_map' && (
+            <div className="rounded-2xl border border-white/15 bg-[#0c121b]/94 p-4 shadow-2xl">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white" style={{ fontFamily: 'var(--font-display)' }}>
+                    Choose a Map
+                  </h2>
+                  <p className="text-[11px] text-slate-400">Singleplayer · pick where to spawn</p>
+                </div>
+                <button
+                  onClick={() => setMenuStep('root')}
+                  className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 hover:bg-white/15 px-2.5 py-1.5 text-xs text-slate-200"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[52vh] overflow-y-auto hud-scroll pr-0.5">
+                {ZONES.map((z) => (
+                  <button
+                    key={z.id}
+                    onClick={() => onStartSingleplayer(z.id)}
+                    className="cursor-pointer flex items-start gap-2.5 rounded-lg border border-white/10 bg-white/5 hover:border-amber-400 hover:bg-amber-500/18 px-3 py-2.5 text-left transition-colors"
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
+                      style={{ backgroundColor: z.accent }}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">{z.name}</div>
+                      <div className="text-[10px] text-slate-400 truncate">{z.subtitle}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {menuStep === 'mp_modes' && (
+            <div className="rounded-2xl border border-white/15 bg-[#0c121b]/94 p-4 shadow-2xl">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white" style={{ fontFamily: 'var(--font-display)' }}>
+                    Choose a Game
+                  </h2>
+                  <p className="text-[11px] text-slate-400">Multiplayer · join a lobby or FFA map server</p>
+                </div>
+                <button
+                  onClick={() => setMenuStep('root')}
+                  className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 hover:bg-white/15 px-2.5 py-1.5 text-xs text-slate-200"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back
+                </button>
+              </div>
+              <div className="flex flex-col gap-2">
+                {MP_MENU_MODES.map((m) => {
+                  const Icon = m.icon;
+                  const count = modeCountFor(m.id);
+                  return (
+                    <button
+                      key={m.id}
+                      onClick={() => {
+                        if (m.id === 'foa') {
+                          setMenuStep('ffa_map');
+                        } else {
+                          onSelectMultiplayerMode(m.id);
+                          setMenuStep('mp_lobby');
+                        }
+                      }}
+                      className="cursor-pointer flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/5 hover:border-amber-400 hover:bg-amber-500/18 px-3.5 py-2.5 text-left transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Icon className={`w-4 h-4 shrink-0 ${m.color}`} />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-white">{m.name}</div>
+                          <div className="text-[11px] text-slate-400 truncate">{m.desc}</div>
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono tabular-nums text-[10px] text-slate-300 bg-white/5 border border-white/10 rounded px-2 py-0.5">
+                        {count} online
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {menuStep === 'ffa_map' && (
+            <div className="rounded-2xl border border-white/15 bg-[#0c121b]/94 p-4 shadow-2xl">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white" style={{ fontFamily: 'var(--font-display)' }}>
+                    FFA Map Servers
+                  </h2>
+                  <p className="text-[11px] text-slate-400">Everyone who picks the same map joins the same server</p>
+                </div>
+                <button
+                  onClick={() => setMenuStep('mp_modes')}
+                  className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 hover:bg-white/15 px-2.5 py-1.5 text-xs text-slate-200"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[52vh] overflow-y-auto hud-scroll pr-0.5">
+                {ZONES.map((z) => {
+                  const count = multiplayer.counts[`foa:${z.id}`] ?? 0;
+                  return (
+                    <button
+                      key={z.id}
+                      onClick={() => onJoinFfaMap(z.id)}
+                      className="cursor-pointer flex flex-col gap-1 rounded-lg border border-white/10 bg-white/5 hover:border-amber-400 hover:bg-amber-500/18 px-3 py-2.5 text-left transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2 w-full">
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: z.accent }}
+                          />
+                          <span className="text-xs font-bold text-white truncate">{z.name}</span>
+                        </span>
+                        <span className="font-mono tabular-nums text-[10px] text-emerald-300 shrink-0">
+                          {count}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">{z.subtitle}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {menuStep === 'mp_lobby' && (
+            <div className="rounded-2xl border border-white/15 bg-[#0c121b]/95 p-4 shadow-2xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2" style={{ fontFamily: 'var(--font-display)' }}>
+                    <Users className="w-4 h-4 text-amber-400" />
+                    {activeLobbyMode.name} Lobby
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    {multiplayer.players.length} player{multiplayer.players.length === 1 ? '' : 's'} waiting · starts for everyone together
+                  </p>
+                </div>
+                <button
+                  onClick={() => {
+                    onLeaveLobby();
+                    setMenuStep('mp_modes');
+                  }}
+                  className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 hover:bg-white/15 px-2.5 py-1.5 text-xs text-slate-200"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Leave
+                </button>
+              </div>
+
+              <div className="rounded-lg border border-white/10 bg-white/5 max-h-48 overflow-y-auto hud-scroll divide-y divide-white/5">
+                {multiplayer.players.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-xs text-slate-400">
+                    Connecting to {activeLobbyMode.name} lobby...
+                  </div>
+                ) : (
+                  multiplayer.players.map((p) => (
+                    <div
+                      key={p.id}
+                      className={`flex items-center justify-between px-3 py-2 text-xs ${
+                        p.id === multiplayer.myId ? 'bg-amber-500/12' : ''
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 text-white font-medium truncate">
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: p.color }} />
+                        {p.username}
+                        {p.id === multiplayer.myId && (
+                          <span className="text-[10px] text-amber-300">(you)</span>
+                        )}
+                      </span>
+                      <span className="text-[10px] uppercase tracking-wide text-slate-400">Ready</span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <button
+                onClick={onStartLobbyMatch}
+                disabled={!multiplayer.inMatch}
+                className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 py-3 text-sm font-bold text-slate-950 transition-colors"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                <Play className="w-4 h-4" />
+                Start Match ({multiplayer.players.length})
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Compact Controls Row */}
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-w-2xl text-xs text-slate-200">
+            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2">
               <div className="font-semibold text-amber-400">Move & Camera</div>
               <div className="mt-0.5 text-slate-300">WASD · Ctrl Sprint · - 1st/3rd</div>
             </div>
-            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2.5">
+            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2">
               <div className="font-semibold text-sky-400">Land, Sea & Air</div>
               <div className="mt-0.5 text-slate-300">E Enter · C Car · K Bike · U Boat · X Air</div>
             </div>
-            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2.5">
+            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2">
               <div className="font-semibold text-emerald-400">Weapons 1–9</div>
               <div className="mt-0.5 text-slate-300">Click Fire · RMB Aim · Shift/0 Util</div>
             </div>
-            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2.5">
+            <div className="rounded-lg bg-[#0d121b]/82 border border-white/15 px-3 py-2">
               <div className="font-semibold text-rose-400">Air Combat</div>
               <div className="mt-0.5 text-slate-300">LMB/L/V · B/G/N Bombs · M Missile</div>
             </div>
           </div>
+          {/* Keep onStart referenced cleanly for fallback compatibility */}
+          <button onClick={onStart} className="hidden" aria-hidden="true" tabIndex={-1} />
+        </div>
+      </div>
+    );
+  }
 
-          <button
-            onClick={onStart}
-            className="pointer-events-auto cursor-pointer whitespace-nowrap shrink-0 rounded-lg bg-amber-500 hover:bg-amber-400 active:scale-[0.98] px-8 py-4 text-lg font-bold text-slate-950 transition-all shadow-lg"
-            style={{ fontFamily: 'var(--font-display)' }}
-          >
-            Play Now
-          </button>
+  // Live 3D off-map waiting lobby room overlay (player can walk, jump & look around inside the room)
+  if (hud.inLobby && hud.lobbyMode) {
+    const lobbyDef = LOBBY_ROOMS[hud.lobbyMode] ?? LOBBY_ROOMS.battle_royale;
+    const activeLobbyMode = MP_MENU_MODES.find((m) => m.id === hud.lobbyMode) ?? MP_MENU_MODES[1];
+    return (
+      <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-6">
+        <div className="flex items-start justify-between gap-4">
+          <div className="pointer-events-auto w-full max-w-xs rounded-2xl border border-white/15 bg-[#0c121b]/88 p-4 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2
+                  className="text-base font-bold text-white flex items-center gap-2 truncate"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  <Users className="w-4 h-4 shrink-0" style={{ color: lobbyDef.accentHex }} />
+                  {activeLobbyMode.name} Lobby
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  {multiplayer.players.length} player{multiplayer.players.length === 1 ? '' : 's'} waiting · Off-map room
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  onLeaveLobby();
+                  setMenuStep('mp_modes');
+                }}
+                className="cursor-pointer inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 hover:bg-white/15 px-2.5 py-1.5 text-xs text-slate-200 shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Leave
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-white/10 bg-white/5 max-h-44 overflow-y-auto hud-scroll divide-y divide-white/5">
+              {multiplayer.players.length === 0 ? (
+                <div className="px-3 py-3 text-center text-xs text-slate-400">
+                  Connecting to {activeLobbyMode.name} lobby...
+                </div>
+              ) : (
+                multiplayer.players.map((p) => (
+                  <div
+                    key={p.id}
+                    className={`flex items-center justify-between px-3 py-1.5 text-xs ${
+                      p.id === multiplayer.myId ? 'bg-amber-500/12' : ''
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 text-white font-medium truncate">
+                      <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: p.color }} />
+                      {p.username}
+                      {p.id === multiplayer.myId && <span className="text-[10px] text-amber-300">(you)</span>}
+                    </span>
+                    <span className="text-[10px] uppercase tracking-wide text-emerald-300">Ready</span>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <button
+              onClick={onStartLobbyMatch}
+              disabled={!multiplayer.inMatch}
+              className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 py-2.5 text-sm font-bold text-slate-950 transition-colors"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              <Play className="w-4 h-4" />
+              Start Match ({multiplayer.players.length})
+            </button>
+          </div>
+
+          <div className="pointer-events-auto flex items-center gap-2.5 rounded-lg bg-[#0c121b]/82 border border-white/15 px-3 py-2 text-xs">
+            <span className="font-semibold text-amber-300 truncate max-w-[140px]">{username}</span>
+            <button
+              onClick={onSignOut}
+              className="cursor-pointer inline-flex items-center gap-1 text-slate-300 hover:text-rose-400 transition-colors"
+              title="Sign Out"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-end justify-between gap-4">
+          <div className="rounded-lg bg-[#0d121b]/78 border border-white/15 px-3 py-2 text-xs text-slate-200">
+            <span className="font-semibold" style={{ color: lobbyDef.accentHex }}>Lobby Controls</span>
+            <span className="ml-2 text-slate-300">Click to look · WASD Move · Space Jump · Ctrl Sprint · - 1st/3rd</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Ghost Spectator Mode Overlay (non-FFA elimination): fly around freely and watch living players
+  if (hud.dead && hud.spectating) {
+    const aliveCount = multiplayer.players.filter((p) => p.alive).length;
+    return (
+      <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-4 sm:p-6">
+        <div className="flex items-start justify-center">
+          <div className="pointer-events-auto flex flex-wrap items-center gap-3 rounded-2xl border border-cyan-400/35 bg-[#0a131f]/86 px-5 py-3 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <Eye className="w-5 h-5 text-cyan-300" />
+              <div>
+                <div
+                  className="text-sm font-bold uppercase tracking-wider text-cyan-200"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  Ghost Spectator
+                </div>
+                <div className="text-[11px] text-slate-300">
+                  {hud.spectateTargetName
+                    ? `Watching ${hud.spectateTargetName} · ${aliveCount} alive`
+                    : `${aliveCount} player${aliveCount === 1 ? '' : 's'} still alive`}
+                  {hud.deathCause ? ` · Eliminated: ${hud.deathCause}` : ''}
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={onCycleSpectate}
+              className="cursor-pointer rounded-lg border border-cyan-400/40 bg-cyan-500/20 hover:bg-cyan-500/35 px-3 py-1.5 text-xs font-semibold text-cyan-100 transition-colors"
+            >
+              Next Player (Tab)
+            </button>
+            <button
+              onClick={onLeaveLobby}
+              className="cursor-pointer rounded-lg border border-white/15 bg-white/10 hover:bg-rose-500/30 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors"
+            >
+              Leave
+            </button>
+          </div>
+        </div>
+
+        <div className="flex justify-center">
+          <div className="rounded-lg bg-[#0c121b]/78 border border-white/15 px-3.5 py-2 text-xs text-slate-200">
+            <span className="font-semibold text-cyan-300">Ghost Flight</span>
+            <span className="ml-2 text-slate-300">Click Look · WASD Fly · Space Up · Q/C Down · Ctrl Fast · Tab Watch Player</span>
+          </div>
         </div>
       </div>
     );
@@ -455,9 +891,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                           strokeDasharray="3 2"
                         />
                       )}
-                      {/* Remote Multiplayer Blips (hidden for disguised props) */}
+                      {/* Remote Multiplayer & Vehicle Blips (hidden for disguised props) */}
                       {multiplayer.players.map((rp) => {
-                        if (rp.id === multiplayer.myId || !rp.alive || rp.role === 'prop') return null;
+                        if (rp.id === multiplayer.myId || !rp.alive || rp.role === 'prop' || rp.ridingWithId) return null;
                         let px = toMapX(rp.x);
                         let py = toMapY(rp.z);
                         const dx = px - half;
@@ -468,13 +904,32 @@ export const GameHud: React.FC<GameHudProps> = ({
                           px = half + (dx / d) * maxR;
                           py = half + (dy / d) * maxR;
                         }
+                        const isMate = Boolean(multiplayer.myTeam && rp.teamId === multiplayer.myTeam.id);
+                        const fill = isMate ? '#22c55e' : rp.color;
+                        if (rp.vehicleKind) {
+                          const rotDeg = 180 - (((rp.vehicleYaw * 180) / Math.PI) % 360);
+                          return (
+                            <g key={rp.id} transform={`translate(${px}, ${py}) rotate(${rotDeg})`}>
+                              <polygon
+                                points={
+                                  rp.vehicleKind === 'aircraft'
+                                    ? '0,-5.5 4.2,3.5 0,1.5 -4.2,3.5'
+                                    : '0,-4.4 3.4,0 3.4,3.8 -3.4,3.8 -3.4,0'
+                                }
+                                fill={fill}
+                                stroke="#ffffff"
+                                strokeWidth="0.85"
+                              />
+                            </g>
+                          );
+                        }
                         return (
                           <circle
                             key={rp.id}
                             cx={px}
                             cy={py}
                             r="3"
-                            fill={rp.color}
+                            fill={fill}
                             stroke="#ffffff"
                             strokeWidth="0.8"
                           />
@@ -568,6 +1023,105 @@ export const GameHud: React.FC<GameHudProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* FFA Team Status Label (directly underneath wanted stars) */}
+              {multiplayer.inMatch && multiplayer.mode === 'foa' && (
+                <div className="w-[138px] sm:w-[154px] rounded-lg bg-[#0c121b]/90 border border-white/15 px-2 py-1.5 flex flex-col gap-1.5 text-[10px]">
+                  {multiplayer.myTeam ? (
+                    <>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold text-emerald-400 truncate">
+                          Team: {multiplayer.myTeam.name}
+                        </span>
+                        <span className="font-mono text-slate-400 shrink-0">
+                          {multiplayer.myTeam.members.length}
+                        </span>
+                      </div>
+                      {multiplayer.myTeam.members.some((m) => m.wantedStars > 0) && (
+                        <div className="rounded bg-rose-500/20 border border-rose-500/40 px-1.5 py-0.5 text-[9px] font-bold text-rose-300 text-center">
+                          PROTECT WANTED MATE!
+                        </div>
+                      )}
+                      <button
+                        onClick={onLeaveTeam}
+                        className="cursor-pointer w-full rounded bg-white/10 hover:bg-rose-500/30 border border-white/15 py-0.5 text-[9px] font-semibold text-slate-200 transition-colors"
+                      >
+                        Leave Team
+                      </button>
+                    </>
+                  ) : creatingTeam ? (
+                    <div className="flex flex-col gap-1">
+                      <input
+                        type="text"
+                        value={teamNameDraft}
+                        onChange={(e) => setTeamNameDraft(e.target.value)}
+                        placeholder="Team name"
+                        maxLength={16}
+                        className="w-full rounded border border-white/15 bg-white/5 px-1.5 py-1 text-[10px] text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                      />
+                      <div className="grid grid-cols-2 gap-1">
+                        <button
+                          onClick={() => {
+                            onCreateTeam(teamNameDraft.trim());
+                            setCreatingTeam(false);
+                            setTeamNameDraft('');
+                          }}
+                          disabled={hud.score < 100000}
+                          className="cursor-pointer rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 py-0.5 text-[9px] font-bold text-slate-950"
+                        >
+                          $100k
+                        </button>
+                        <button
+                          onClick={() => {
+                            setCreatingTeam(false);
+                            setTeamNameDraft('');
+                          }}
+                          className="cursor-pointer rounded bg-white/10 hover:bg-white/20 py-0.5 text-[9px] font-semibold text-slate-200"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-300">No Team</span>
+                        <span className="font-mono text-[9px] text-amber-300">$100k</span>
+                      </div>
+                      <button
+                        onClick={() => setCreatingTeam(true)}
+                        className="cursor-pointer w-full rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 py-0.5 text-[9px] font-bold text-amber-300 transition-colors"
+                      >
+                        Create Team
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Incoming Team Invite Request (from punch!) */}
+              {multiplayer.inMatch && multiplayer.mode === 'foa' && multiplayer.pendingInvite && (
+                <div className="w-[138px] sm:w-[154px] rounded-lg bg-[#0d1f18]/95 border border-emerald-400/55 px-2 py-1.5 flex flex-col gap-1 text-[10px] shadow-lg">
+                  <div className="font-bold text-emerald-300 leading-tight">
+                    {multiplayer.pendingInvite.fromUsername} invited you to{' '}
+                    <span className="text-white">{multiplayer.pendingInvite.teamName}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      onClick={() => onRespondTeamInvite(multiplayer.pendingInvite!.teamId, true)}
+                      className="cursor-pointer rounded bg-emerald-500 hover:bg-emerald-400 py-0.5 text-[9px] font-bold text-slate-950"
+                    >
+                      Accept
+                    </button>
+                    <button
+                      onClick={() => onRespondTeamInvite(multiplayer.pendingInvite!.teamId, false)}
+                      className="cursor-pointer rounded bg-white/10 hover:bg-rose-500/30 py-0.5 text-[9px] font-semibold text-slate-200"
+                    >
+                      Decline
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -685,42 +1239,46 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <Users className="w-3.5 h-3.5" />
                 <span>Chars ({CHARACTERS.length})</span>
               </button>
-              <button
-                onClick={() => setDrawer((d) => (d === 'cars' ? 'none' : 'cars'))}
-                className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  drawer === 'cars' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
-                }`}
-              >
-                <Car className="w-3.5 h-3.5" />
-                <span>Cars ({CARS.length})</span>
-              </button>
-              <button
-                onClick={() => setDrawer((d) => (d === 'bikes' ? 'none' : 'bikes'))}
-                className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  drawer === 'bikes' ? 'bg-orange-400 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
-                }`}
-              >
-                <Bike className="w-3.5 h-3.5" />
-                <span>Bikes ({MOTORBIKES.length})</span>
-              </button>
-              <button
-                onClick={() => setDrawer((d) => (d === 'boats' ? 'none' : 'boats'))}
-                className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  drawer === 'boats' ? 'bg-teal-400 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
-                }`}
-              >
-                <Ship className="w-3.5 h-3.5" />
-                <span>Boats ({BOATS.length})</span>
-              </button>
-              <button
-                onClick={() => setDrawer((d) => (d === 'aircraft' ? 'none' : 'aircraft'))}
-                className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  drawer === 'aircraft' ? 'bg-sky-400 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
-                }`}
-              >
-                <Plane className="w-3.5 h-3.5" />
-                <span>Air ({AIRCRAFT.length})</span>
-              </button>
+              {hud.vehiclesEnabled && (
+                <>
+                  <button
+                    onClick={() => setDrawer((d) => (d === 'cars' ? 'none' : 'cars'))}
+                    className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      drawer === 'cars' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    <Car className="w-3.5 h-3.5" />
+                    <span>Cars ({CARS.length})</span>
+                  </button>
+                  <button
+                    onClick={() => setDrawer((d) => (d === 'bikes' ? 'none' : 'bikes'))}
+                    className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      drawer === 'bikes' ? 'bg-orange-400 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    <Bike className="w-3.5 h-3.5" />
+                    <span>Bikes ({MOTORBIKES.length})</span>
+                  </button>
+                  <button
+                    onClick={() => setDrawer((d) => (d === 'boats' ? 'none' : 'boats'))}
+                    className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      drawer === 'boats' ? 'bg-teal-400 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    <Ship className="w-3.5 h-3.5" />
+                    <span>Boats ({BOATS.length})</span>
+                  </button>
+                  <button
+                    onClick={() => setDrawer((d) => (d === 'aircraft' ? 'none' : 'aircraft'))}
+                    className={`cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      drawer === 'aircraft' ? 'bg-sky-400 text-slate-950 font-semibold' : 'text-slate-200 hover:bg-white/10'
+                    }`}
+                  >
+                    <Plane className="w-3.5 h-3.5" />
+                    <span>Air ({AIRCRAFT.length})</span>
+                  </button>
+                </>
+              )}
               <span className="w-px h-4 bg-white/15 mx-0.5" />
               <button
                 onClick={onToggleFirstPerson}
@@ -1006,8 +1564,10 @@ export const GameHud: React.FC<GameHudProps> = ({
                   : hud.freefalling
                   ? 'FREEFALLING · Space Open Parachute · WASD Drift'
                   : hud.inWater
-                  ? 'SINKING! You must use a boat on ocean water'
-                  : 'WASD Move · Ctrl Sprint · Space Jump · RMB Aim · - 1st/3rd · E Enter · K Bike · U Boat')}
+                  ? hud.vehiclesEnabled ? 'SINKING! You must use a boat on ocean water' : 'Stay on land!'
+                  : hud.vehiclesEnabled
+                  ? 'WASD Move · Ctrl Sprint · Space Jump · RMB Aim · - 1st/3rd · E Enter · K Bike · U Boat'
+                  : 'WASD Move · Ctrl Sprint · Space Jump · RMB Aim · - 1st/3rd')}
               {hud.mode === 'car' && 'WASD Drive · Space Hop · Click Look · - 1st/3rd · E Exit · C Repair/Respawn · K Bike · U Boat'}
               {hud.mode === 'bike' && 'WASD Ride · A/D Lean · Space Hop · - 1st/3rd · E Exit · K Respawn · C Car · U Boat'}
               {hud.mode === 'boat' && 'WASD Pilot Ocean Speedcraft · A/D Carve · - 1st/3rd · E Exit · U Respawn · C/K Land'}

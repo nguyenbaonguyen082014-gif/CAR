@@ -20,6 +20,77 @@ export const DESERT_ROAD_WIDTH = 34.5; // 3/4 of original 46
 export const MPH_TO_WORLD_SPEED = 0.44704; // Exact real-world proportionality: 1 mph = 0.44704 m/s (1 unit = 1m)
 export const DESERT_VILLAGE_CENTER: [number, number] = [-5120, 360];
 
+export interface LobbyRoomDef {
+  id: 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt';
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  halfSize: number;
+  height: number;
+  accent: number;
+  accentHex: string;
+}
+
+// Separate enclosed lobby rooms placed far outside the 9-island map (WORLD_BOUND = 12000)
+export const LOBBY_ROOMS: Record<LobbyRoomDef['id'], LobbyRoomDef> = {
+  battle_royale: {
+    id: 'battle_royale',
+    name: 'Battle Royale Lobby',
+    x: 15500,
+    y: 320,
+    z: 15500,
+    halfSize: 28,
+    height: 18,
+    accent: 0xa855f7,
+    accentHex: '#a855f7',
+  },
+  last_man_standing: {
+    id: 'last_man_standing',
+    name: 'Last Man Standing Lobby',
+    x: -15500,
+    y: 320,
+    z: 15500,
+    halfSize: 28,
+    height: 18,
+    accent: 0x10b981,
+    accentHex: '#10b981',
+  },
+  sniper_wars: {
+    id: 'sniper_wars',
+    name: 'Sniper Wars Lobby',
+    x: 15500,
+    y: 320,
+    z: -15500,
+    halfSize: 28,
+    height: 18,
+    accent: 0x38bdf8,
+    accentHex: '#38bdf8',
+  },
+  prop_hunt: {
+    id: 'prop_hunt',
+    name: 'Prop Hunt Lobby',
+    x: -15500,
+    y: 320,
+    z: -15500,
+    halfSize: 28,
+    height: 18,
+    accent: 0xf43f5e,
+    accentHex: '#f43f5e',
+  },
+  foa: {
+    id: 'foa',
+    name: 'Free For All Lobby',
+    x: 0,
+    y: 320,
+    z: -16500,
+    halfSize: 28,
+    height: 18,
+    accent: 0xf59e0b,
+    accentHex: '#f59e0b',
+  },
+};
+
 export const ZONES: ZoneDef[] = [
   {
     id: 'freeway',

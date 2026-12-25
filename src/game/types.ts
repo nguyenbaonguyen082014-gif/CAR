@@ -23,6 +23,26 @@ export interface AuthUser {
   token: string;
 }
 
+export interface TeamMemberInfo {
+  id: string;
+  username: string;
+  wantedStars: number;
+}
+
+export interface TeamInfo {
+  id: string;
+  name: string;
+  leaderId: string;
+  members: TeamMemberInfo[];
+}
+
+export interface TeamInvite {
+  teamId: string;
+  teamName: string;
+  fromId: string;
+  fromUsername: string;
+}
+
 export interface RemotePlayerView {
   id: string;
   username: string;
@@ -39,6 +59,16 @@ export interface RemotePlayerView {
   kills: number;
   deaths: number;
   color: string;
+  wantedStars: number;
+  teamId: string | null;
+  teamName: string | null;
+  vehicleKind: 'car' | 'bike' | 'boat' | 'aircraft' | null;
+  vehicleIndex: number;
+  vehicleYaw: number;
+  vehiclePitch: number;
+  vehicleRoll: number;
+  vehicleSpeedMph: number;
+  ridingWithId: string | null;
 }
 
 export interface MultiplayerSnapshot {
@@ -55,7 +85,13 @@ export interface MultiplayerSnapshot {
   myRole: 'fighter' | 'hunter' | 'prop';
   myPropKind: PropDisguiseKind;
   myId: string | null;
+  myTeam: TeamInfo | null;
+  pendingInvite: TeamInvite | null;
+  ridingWithId: string | null;
+  ridingDriverName: string | null;
+  ridingVehicleName: string | null;
   players: RemotePlayerView[];
+  counts: Record<string, number>;
 }
 
 export type PlayMode = 'foot' | 'car' | 'bike' | 'boat' | 'aircraft';
@@ -295,6 +331,11 @@ export interface HudSnapshot {
   playerX: number;
   playerZ: number;
   minimapCops: MinimapBlip[];
+  inLobby: boolean;
+  lobbyMode: MultiplayerMode | null;
+  spectating: boolean;
+  spectateTargetName: string | null;
+  vehiclesEnabled: boolean;
 }
 
 export type PoliceUnitKind = 'car' | 'boat' | 'heli' | 'jet';

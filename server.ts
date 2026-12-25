@@ -36,6 +36,42 @@ interface SessionInfo {
   createdAt: number;
 }
 
+const TEAM_CREATE_COST = 100000;
+
+// Off-map lobby room spawn positions (must match LOBBY_ROOMS in src/game/data.ts)
+const LOBBY_SPAWNS: Record<MultiplayerMode, { x: number; y: number; z: number }> = {
+  battle_royale: { x: 15500, y: 320, z: 15508 },
+  last_man_standing: { x: -15500, y: 320, z: 15508 },
+  sniper_wars: { x: 15500, y: 320, z: -15492 },
+  prop_hunt: { x: -15500, y: 320, z: -15492 },
+  foa: { x: 0, y: 320, z: -16492 },
+};
+
+// Widely separated spawn points across the 9 islands so players never die off-spawn in non-FFA modes
+const MATCH_SPAWNS: Array<{ zone: string; x: number; z: number }> = [
+  { zone: 'freeway', x: 0, z: 180 },
+  { zone: 'freeway', x: 180, z: -160 },
+  { zone: 'baseplate', x: -650, z: -4950 },
+  { zone: 'baseplate', x: 700, z: -4750 },
+  { zone: 'city', x: 4700, z: -600 },
+  { zone: 'city', x: 5250, z: 750 },
+  { zone: 'airport', x: -550, z: 4850 },
+  { zone: 'airport', x: 650, z: 5050 },
+  { zone: 'desert', x: -4900, z: -550 },
+  { zone: 'desert', x: -5200, z: 520 },
+  { zone: 'glacier', x: -6700, z: -5550 },
+  { zone: 'volcano', x: 6750, z: -5550 },
+  { zone: 'jungle', x: -6750, z: 5550 },
+  { zone: 'cyber', x: 6750, z: 5550 },
+];
+
+interface TeamRecord {
+  id: string;
+  name: string;
+  leaderId: string;
+  memberIds: Set<string>;
+}
+
 interface RoomPlayer {
   id: string;
   ws: WebSocket;
@@ -53,7 +89,18 @@ interface RoomPlayer {
   kills: number;
   deaths: number;
   color: string;
+  score: number;
+  wantedStars: number;
+  teamId: string | null;
+  vehicleKind: 'car' | 'bike' | 'boat' | 'aircraft' | null;
+  vehicleIndex: number;
+  vehicleYaw: number;
+  vehiclePitch: number;
+  vehicleRoll: number;
+  vehicleSpeedMph: number;
+  ridingWithId: string | null;
   lastHitAt: number;
+  lastRamAt: number;
   respawnTimer: number;
   stormTickAccum: number;
 }
@@ -70,6 +117,7 @@ interface RoomState {
   stormZ: number;
   stormRadius: number;
   players: Map<string, RoomPlayer>;
+  teams: Map<string, TeamRecord>;
 }
 
 // ---------- Persistent User Store (salted scrypt hashes only) ----------
@@ -153,6 +201,24 @@ function sanitizeRoomId(raw: unknown): string {
 // ---------- Multiplayer Rooms ----------
 const rooms = new Map<string, RoomState>();
 const wsToPlayer = new WeakMap<WebSocket, { roomKey: string; playerId: string }>();
+const authedSockets = new Set<WebSocket>();
+
+function buildRoomCounts(): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const room of rooms.values()) {
+    counts[room.key] = room.players.size;
+  }
+  return counts;
+}
+
+function broadcastCounts() {
+  const msg = JSON.stringify({ type: 'counts', counts: buildRoomCounts() });
+  for (const sock of authedSockets) {
+    if (sock.readyState === WebSocket.OPEN) {
+      sock.send(msg);
+    }
+  }
+}
 
 function getOrCreateRoom(mode: MultiplayerMode, roomId: string): RoomState {
   const key = `${mode}:${roomId}`;
@@ -162,7 +228,8 @@ function getOrCreateRoom(mode: MultiplayerMode, roomId: string): RoomState {
       key,
       mode,
       roomId,
-      status: mode === 'foa' || mode === 'sniper_wars' ? 'active' : 'lobby',
+      // FFA drops straight into active map servers; all other games wait in a shared lobby first.
+      status: mode === 'foa' ? 'active' : 'lobby',
       roundTimer: mode === 'prop_hunt' ? 150 : mode === 'battle_royale' ? 240 : 180,
       winner: null,
       restartTimer: 0,
@@ -170,10 +237,64 @@ function getOrCreateRoom(mode: MultiplayerMode, roomId: string): RoomState {
       stormZ: 0,
       stormRadius: 9000,
       players: new Map(),
+      teams: new Map(),
     };
     rooms.set(key, room);
   }
   return room;
+}
+
+function sanitizeTeamName(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().replace(/[^\w\s-]/g, '').replace(/\s+/g, ' ').slice(0, 16);
+  return cleaned.length >= 2 ? cleaned : fallback;
+}
+
+function removePlayerFromTeam(room: RoomState, player: RoomPlayer) {
+  if (!player.teamId) return;
+  const team = room.teams.get(player.teamId);
+  const oldTeamId = player.teamId;
+  player.teamId = null;
+  // Detach from any former teammate's vehicle
+  if (player.ridingWithId) {
+    const driver = room.players.get(player.ridingWithId);
+    if (driver && driver.teamId === oldTeamId) {
+      player.ridingWithId = null;
+    }
+  }
+  for (const other of room.players.values()) {
+    if (other.ridingWithId === player.id && other.teamId === oldTeamId) {
+      other.ridingWithId = null;
+    }
+  }
+  if (!team) return;
+  team.memberIds.delete(player.id);
+  if (team.memberIds.size === 0) {
+    room.teams.delete(team.id);
+  } else if (team.leaderId === player.id) {
+    const nextLeader = team.memberIds.values().next().value;
+    if (nextLeader) team.leaderId = nextLeader;
+  }
+}
+
+function triggerWantedTeamWipe(room: RoomState, victim: RoomPlayer, cause: string) {
+  if (!victim.teamId || victim.wantedStars <= 0) return;
+  const team = room.teams.get(victim.teamId);
+  if (!team) return;
+  for (const memberId of team.memberIds) {
+    if (memberId === victim.id) continue;
+    const mate = room.players.get(memberId);
+    if (!mate || !mate.alive) continue;
+    mate.alive = false;
+    mate.hp = 0;
+    mate.deaths++;
+    mate.respawnTimer = 3.0;
+    sendJson(mate.ws, {
+      type: 'team_wiped',
+      teammate: victim.username,
+      cause,
+    });
+  }
 }
 
 function startRound(room: RoomState) {
@@ -186,11 +307,31 @@ function startRound(room: RoomState) {
   room.stormRadius = 9000;
 
   const list = Array.from(room.players.values());
+  // Shuffle spread-out spawn points across the 9 islands so nobody spawns right on top of someone else
+  const shuffledSpawns = MATCH_SPAWNS.slice();
+  for (let i = shuffledSpawns.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffledSpawns[i], shuffledSpawns[j]] = [shuffledSpawns[j], shuffledSpawns[i]];
+  }
+
   list.forEach((p, idx) => {
     p.alive = true;
     p.hp = 100;
     p.respawnTimer = 0;
     p.stormTickAccum = 0;
+    p.vehicleKind = null;
+    p.vehicleIndex = -1;
+    p.ridingWithId = null;
+    p.mode = 'foot';
+
+    const sp = shuffledSpawns[idx % shuffledSpawns.length];
+    const extraRing = Math.floor(idx / shuffledSpawns.length);
+    const ox = extraRing > 0 ? Math.cos(idx * 2.1) * (45 + extraRing * 30) : (Math.random() - 0.5) * 14;
+    const oz = extraRing > 0 ? Math.sin(idx * 2.1) * (45 + extraRing * 30) : (Math.random() - 0.5) * 14;
+    p.x = sp.x + ox;
+    p.y = 0;
+    p.z = sp.z + oz;
+
     if (room.mode === 'prop_hunt') {
       p.role = idx % 2 === 0 ? 'prop' : 'hunter';
       if (p.role === 'prop') {
@@ -199,6 +340,16 @@ function startRound(room: RoomState) {
     } else {
       p.role = 'fighter';
     }
+    sendJson(p.ws, {
+      type: 'match_started',
+      mode: room.mode,
+      roomId: room.roomId,
+      role: p.role,
+      propKind: p.propKind,
+      spawnZone: sp.zone,
+      spawnX: p.x,
+      spawnZ: p.z,
+    });
   });
 }
 
@@ -209,22 +360,49 @@ function sendJson(ws: WebSocket, payload: unknown) {
 }
 
 function broadcastRoom(room: RoomState) {
-  const players = Array.from(room.players.values()).map((p) => ({
-    id: p.id,
-    username: p.username,
-    x: p.x,
-    y: p.y,
-    z: p.z,
-    yaw: p.yaw,
-    pitch: p.pitch,
-    hp: p.hp,
-    alive: p.alive,
-    mode: p.mode,
-    role: p.role,
-    propKind: p.propKind,
-    kills: p.kills,
-    deaths: p.deaths,
-    color: p.color,
+  const players = Array.from(room.players.values()).map((p) => {
+    const team = p.teamId ? room.teams.get(p.teamId) : null;
+    return {
+      id: p.id,
+      username: p.username,
+      x: p.x,
+      y: p.y,
+      z: p.z,
+      yaw: p.yaw,
+      pitch: p.pitch,
+      hp: p.hp,
+      alive: p.alive,
+      mode: p.mode,
+      role: p.role,
+      propKind: p.propKind,
+      kills: p.kills,
+      deaths: p.deaths,
+      color: p.color,
+      wantedStars: p.wantedStars,
+      teamId: p.teamId,
+      teamName: team ? team.name : null,
+      vehicleKind: p.vehicleKind,
+      vehicleIndex: p.vehicleIndex,
+      vehicleYaw: p.vehicleYaw,
+      vehiclePitch: p.vehiclePitch,
+      vehicleRoll: p.vehicleRoll,
+      vehicleSpeedMph: p.vehicleSpeedMph,
+      ridingWithId: p.ridingWithId,
+    };
+  });
+
+  const teams = Array.from(room.teams.values()).map((t) => ({
+    id: t.id,
+    name: t.name,
+    leaderId: t.leaderId,
+    members: Array.from(t.memberIds)
+      .map((mid) => room.players.get(mid))
+      .filter((m): m is RoomPlayer => Boolean(m))
+      .map((m) => ({
+        id: m.id,
+        username: m.username,
+        wantedStars: m.wantedStars,
+      })),
   }));
 
   const msg = JSON.stringify({
@@ -238,6 +416,7 @@ function broadcastRoom(room: RoomState) {
     stormZ: Math.round(room.stormZ),
     stormRadius: Math.round(room.stormRadius),
     players,
+    teams,
   });
 
   for (const p of room.players.values()) {
@@ -252,6 +431,15 @@ function leaveCurrentRoom(ws: WebSocket) {
   if (!info) return;
   const room = rooms.get(info.roomKey);
   if (room) {
+    const leaving = room.players.get(info.playerId);
+    if (leaving) {
+      removePlayerFromTeam(room, leaving);
+    }
+    for (const other of room.players.values()) {
+      if (other.ridingWithId === info.playerId) {
+        other.ridingWithId = null;
+      }
+    }
     room.players.delete(info.playerId);
     if (room.players.size === 0) {
       rooms.delete(info.roomKey);
@@ -260,6 +448,7 @@ function leaveCurrentRoom(ws: WebSocket) {
     }
   }
   wsToPlayer.delete(ws);
+  broadcastCounts();
 }
 
 function checkWinConditions(room: RoomState) {
@@ -267,7 +456,7 @@ function checkWinConditions(room: RoomState) {
   const list = Array.from(room.players.values());
   if (list.length < 2) return;
 
-  if (room.mode === 'battle_royale' || room.mode === 'last_man_standing') {
+  if (room.mode === 'battle_royale' || room.mode === 'last_man_standing' || room.mode === 'sniper_wars') {
     const alive = list.filter((p) => p.alive);
     if (alive.length <= 1) {
       room.status = 'ended';
@@ -337,8 +526,8 @@ setInterval(() => {
         }
       }
 
-      // Instant-respawn modes
-      if (room.mode === 'foa' || room.mode === 'sniper_wars') {
+      // Instant-respawn only in FFA; all non-FFA modes put dead players into ghost spectator mode
+      if (room.mode === 'foa') {
         for (const p of room.players.values()) {
           if (!p.alive) {
             p.respawnTimer -= dt;
@@ -446,6 +635,19 @@ async function main() {
   wss.on('connection', (ws) => {
     let authedUser: SessionInfo | null = null;
 
+    // Gentle proxy keepalive every 15s so AFK players never get silently dropped by reverse proxies.
+    // We intentionally never terminate idle sockets so players can stay AFK as long as they want.
+    const keepaliveTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.ping();
+          ws.send(JSON.stringify({ type: 'keepalive', t: Date.now() }));
+        } catch {
+          // Ignore transient send errors; close handler will clean up if truly gone
+        }
+      }
+    }, 15000);
+
     ws.on('message', (raw) => {
       let msg: Record<string, unknown>;
       try {
@@ -456,6 +658,11 @@ async function main() {
 
       const type = String(msg.type || '');
 
+      if (type === 'heartbeat') {
+        sendJson(ws, { type: 'heartbeat_ack', t: Date.now() });
+        return;
+      }
+
       if (type === 'auth') {
         const info = getSessionFromToken(typeof msg.token === 'string' ? msg.token : null);
         if (!info) {
@@ -463,7 +670,9 @@ async function main() {
           return;
         }
         authedUser = info;
+        authedSockets.add(ws);
         sendJson(ws, { type: 'authed', username: info.username });
+        sendJson(ws, { type: 'counts', counts: buildRoomCounts() });
         return;
       }
 
@@ -488,13 +697,19 @@ async function main() {
               : 'hunter'
             : 'fighter';
 
+        const isLobbySpawn = room.status === 'lobby';
+        const lobbyOrigin = LOBBY_SPAWNS[mode];
+        const spawnX = isLobbySpawn ? lobbyOrigin.x + (Math.random() - 0.5) * 10 : 0;
+        const spawnY = isLobbySpawn ? lobbyOrigin.y : 0;
+        const spawnZ = isLobbySpawn ? lobbyOrigin.z + (Math.random() - 0.5) * 10 : 42;
+
         const player: RoomPlayer = {
           id: playerId,
           ws,
           username: authedUser.username,
-          x: 0,
-          y: 0,
-          z: 42,
+          x: spawnX,
+          y: spawnY,
+          z: spawnZ,
           yaw: Math.PI,
           pitch: 0,
           hp: 100,
@@ -505,7 +720,18 @@ async function main() {
           kills: 0,
           deaths: 0,
           color,
+          score: 0,
+          wantedStars: 0,
+          teamId: null,
+          vehicleKind: null,
+          vehicleIndex: -1,
+          vehicleYaw: 0,
+          vehiclePitch: 0,
+          vehicleRoll: 0,
+          vehicleSpeedMph: 0,
+          ridingWithId: null,
           lastHitAt: 0,
+          lastRamAt: 0,
           respawnTimer: 0,
           stormTickAccum: 0,
         };
@@ -517,10 +743,12 @@ async function main() {
           id: playerId,
           mode: room.mode,
           roomId: room.roomId,
+          status: room.status,
           role: player.role,
           propKind: player.propKind,
         });
         broadcastRoom(room);
+        broadcastCounts();
         return;
       }
 
@@ -555,15 +783,226 @@ async function main() {
       if (type === 'sync') {
         const num = (v: unknown, fallback: number, min: number, max: number) =>
           typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
-        player.x = num(msg.x, player.x, -12500, 12500);
+        player.x = num(msg.x, player.x, -22000, 22000);
         player.y = num(msg.y, player.y, -20, 4000);
-        player.z = num(msg.z, player.z, -12500, 12500);
+        player.z = num(msg.z, player.z, -22000, 22000);
         player.yaw = num(msg.yaw, player.yaw, -Math.PI * 8, Math.PI * 8);
         player.pitch = num(msg.pitch, player.pitch, -Math.PI, Math.PI);
         const modeVal = String(msg.mode || player.mode);
         if (['foot', 'car', 'bike', 'boat', 'aircraft'].includes(modeVal)) {
           player.mode = modeVal as PlayMode;
         }
+        if (typeof msg.score === 'number' && Number.isFinite(msg.score)) {
+          player.score = Math.max(0, Math.min(1000000000, Math.floor(msg.score)));
+        }
+        const prevWanted = player.wantedStars;
+        if (typeof msg.wantedStars === 'number' && Number.isFinite(msg.wantedStars)) {
+          player.wantedStars = Math.max(0, Math.min(5, Math.floor(msg.wantedStars)));
+        }
+        if (room.mode === 'foa' && player.teamId && prevWanted === 0 && player.wantedStars > 0) {
+          const team = room.teams.get(player.teamId);
+          if (team) {
+            for (const mid of team.memberIds) {
+              if (mid === player.id) continue;
+              const mate = room.players.get(mid);
+              if (mate) {
+                sendJson(mate.ws, {
+                  type: 'notice',
+                  text: `⚠ ${player.username} is WANTED (★${player.wantedStars})! Protect them or your whole team dies!`,
+                });
+              }
+            }
+          }
+        }
+
+        const allowVehicles = room.mode === 'foa' || room.mode === 'last_man_standing';
+        const vKind = allowVehicles ? msg.vehicleKind : null;
+        if (vKind === 'car' || vKind === 'bike' || vKind === 'boat' || vKind === 'aircraft') {
+          player.vehicleKind = vKind;
+          player.vehicleIndex = Math.max(0, Math.min(32, Math.floor(num(msg.vehicleIndex, 0, 0, 32))));
+          player.vehicleYaw = num(msg.vehicleYaw, 0, -Math.PI * 8, Math.PI * 8);
+          player.vehiclePitch = num(msg.vehiclePitch, 0, -Math.PI * 4, Math.PI * 4);
+          player.vehicleRoll = num(msg.vehicleRoll, 0, -Math.PI * 4, Math.PI * 4);
+          player.vehicleSpeedMph = num(msg.vehicleSpeedMph, 0, -1000, 5000);
+        } else {
+          player.vehicleKind = null;
+          player.vehicleIndex = -1;
+          player.vehicleSpeedMph = 0;
+          if (!allowVehicles && player.mode !== 'foot') player.mode = 'foot';
+        }
+
+        if (typeof msg.ridingWithId === 'string' && msg.ridingWithId.length > 0) {
+          const driver = room.players.get(msg.ridingWithId);
+          if (driver && driver.id !== player.id && player.teamId && driver.teamId === player.teamId && driver.vehicleKind) {
+            player.ridingWithId = driver.id;
+          } else {
+            player.ridingWithId = null;
+          }
+        } else {
+          player.ridingWithId = null;
+        }
+
+        if (typeof msg.hp === 'number' && Number.isFinite(msg.hp)) {
+          player.hp = Math.max(0, Math.min(100, Math.round(msg.hp)));
+        }
+        return;
+      }
+
+      if (type === 'team_create') {
+        if (room.mode !== 'foa') {
+          sendJson(ws, { type: 'notice', text: 'Teams are available in FFA mode.' });
+          return;
+        }
+        if (player.teamId) {
+          sendJson(ws, { type: 'notice', text: 'Leave your current team first.' });
+          return;
+        }
+        if (player.score < TEAM_CREATE_COST) {
+          sendJson(ws, {
+            type: 'notice',
+            text: `Creating a team costs $100,000 Score (you have $${player.score.toLocaleString()}).`,
+          });
+          return;
+        }
+        player.score -= TEAM_CREATE_COST;
+        const teamId = `t_${crypto.randomBytes(4).toString('hex')}`;
+        const teamName = sanitizeTeamName(msg.name, `${player.username.slice(0, 10)}'s Team`);
+        const team: TeamRecord = {
+          id: teamId,
+          name: teamName,
+          leaderId: player.id,
+          memberIds: new Set([player.id]),
+        };
+        room.teams.set(teamId, team);
+        player.teamId = teamId;
+        sendJson(ws, { type: 'score_deduct', amount: TEAM_CREATE_COST, reason: `Created team "${teamName}"` });
+        sendJson(ws, { type: 'notice', text: `Team "${teamName}" created (-$100,000)! Punch players to invite them.` });
+        broadcastRoom(room);
+        return;
+      }
+
+      if (type === 'team_invite') {
+        if (room.mode !== 'foa') return;
+        const targetId = String(msg.targetId || '');
+        const target = room.players.get(targetId);
+        if (!target || target.id === player.id) return;
+        if (player.teamId && player.teamId === target.teamId) {
+          // Punching a teammate does nothing!
+          return;
+        }
+        if (!player.teamId) {
+          sendJson(ws, { type: 'notice', text: 'Create a team ($100,000) first to invite players!' });
+          return;
+        }
+        const team = room.teams.get(player.teamId);
+        if (!team) return;
+        sendJson(target.ws, {
+          type: 'team_invite',
+          teamId: team.id,
+          teamName: team.name,
+          fromId: player.id,
+          fromUsername: player.username,
+        });
+        sendJson(ws, { type: 'notice', text: `Sent team invite to ${target.username}!` });
+        return;
+      }
+
+      if (type === 'team_respond') {
+        if (room.mode !== 'foa') return;
+        const teamId = String(msg.teamId || '');
+        const accept = Boolean(msg.accept);
+        const team = room.teams.get(teamId);
+        if (!accept) return;
+        if (!team) {
+          sendJson(ws, { type: 'notice', text: 'That team no longer exists.' });
+          return;
+        }
+        removePlayerFromTeam(room, player);
+        team.memberIds.add(player.id);
+        player.teamId = team.id;
+        for (const mid of team.memberIds) {
+          const mate = room.players.get(mid);
+          if (mate) {
+            sendJson(mate.ws, { type: 'notice', text: `${player.username} joined team "${team.name}"!` });
+          }
+        }
+        broadcastRoom(room);
+        return;
+      }
+
+      if (type === 'team_leave') {
+        if (!player.teamId) return;
+        const oldTeam = room.teams.get(player.teamId);
+        const oldName = oldTeam?.name ?? 'team';
+        removePlayerFromTeam(room, player);
+        sendJson(ws, { type: 'notice', text: `You left "${oldName}".` });
+        if (oldTeam && oldTeam.memberIds.size > 0) {
+          for (const mid of oldTeam.memberIds) {
+            const mate = room.players.get(mid);
+            if (mate) sendJson(mate.ws, { type: 'notice', text: `${player.username} left "${oldName}".` });
+          }
+        }
+        broadcastRoom(room);
+        return;
+      }
+
+      if (type === 'died') {
+        if (!player.alive) return;
+        player.alive = false;
+        player.hp = 0;
+        player.deaths++;
+        player.ridingWithId = null;
+        if (room.mode === 'foa') {
+          player.respawnTimer = 3.0;
+        }
+        const cause = typeof msg.cause === 'string' ? msg.cause.slice(0, 64) : 'Eliminated';
+        if (room.mode === 'foa' && player.teamId && player.wantedStars > 0) {
+          triggerWantedTeamWipe(room, player, cause);
+        }
+        checkWinConditions(room);
+        broadcastRoom(room);
+        return;
+      }
+
+      if (type === 'ram') {
+        if (room.status !== 'active' || !player.alive) return;
+        const targetId = String(msg.targetId || '');
+        const target = room.players.get(targetId);
+        if (!target || target.id === player.id || !target.alive) return;
+        // Friendly fire immunity: cannot hurt teammates!
+        if (player.teamId && player.teamId === target.teamId) return;
+        const now = Date.now();
+        if (now - target.lastRamAt < 220) return;
+        target.lastRamAt = now;
+        const rawDmg = typeof msg.damage === 'number' && Number.isFinite(msg.damage) ? msg.damage : 25;
+        const dmg = Math.max(8, Math.min(100, Math.round(rawDmg)));
+        const ix = Math.max(-180, Math.min(180, typeof msg.impulseX === 'number' && Number.isFinite(msg.impulseX) ? msg.impulseX : 0));
+        const iz = Math.max(-180, Math.min(180, typeof msg.impulseZ === 'number' && Number.isFinite(msg.impulseZ) ? msg.impulseZ : 0));
+        const kind = msg.kind === 'runover' ? 'runover' : 'vehicle';
+        const cause = kind === 'runover' ? `Run over by ${player.username}` : `Rammed by ${player.username}`;
+
+        target.hp = Math.max(0, target.hp - dmg);
+        sendJson(target.ws, {
+          type: 'rammed',
+          damage: dmg,
+          impulseX: ix,
+          impulseZ: iz,
+          cause,
+        });
+
+        if (target.hp <= 0) {
+          target.alive = false;
+          target.deaths++;
+          player.kills++;
+          if (room.mode === 'foa') {
+            target.respawnTimer = 3.0;
+          }
+          if (room.mode === 'foa' && target.teamId && target.wantedStars > 0) {
+            triggerWantedTeamWipe(room, target, cause);
+          }
+          checkWinConditions(room);
+        }
+        broadcastRoom(room);
         return;
       }
 
@@ -572,6 +1011,8 @@ async function main() {
         const targetId = String(msg.targetId || '');
         const target = room.players.get(targetId);
         if (!target || target.id === player.id || !target.alive) return;
+        // Friendly fire immunity: cannot hurt teammates!
+        if (player.teamId && player.teamId === target.teamId) return;
         const now = Date.now();
         if (now - target.lastHitAt < 90) return;
 
@@ -585,11 +1026,12 @@ async function main() {
         target.lastHitAt = now;
         target.hp = Math.max(0, target.hp - dmg);
         const weapon = typeof msg.weapon === 'string' ? msg.weapon.slice(0, 32) : 'Weapon';
+        const cause = `${player.username} (${weapon})`;
 
         sendJson(target.ws, {
           type: 'damaged',
           amount: dmg,
-          cause: `${player.username} (${weapon})`,
+          cause,
           hp: target.hp,
         });
 
@@ -597,8 +1039,11 @@ async function main() {
           target.alive = false;
           target.deaths++;
           player.kills++;
-          if (room.mode === 'foa' || room.mode === 'sniper_wars') {
+          if (room.mode === 'foa') {
             target.respawnTimer = 3.0;
+          }
+          if (room.mode === 'foa' && target.teamId && target.wantedStars > 0) {
+            triggerWantedTeamWipe(room, target, cause);
           }
           checkWinConditions(room);
         }
@@ -607,6 +1052,8 @@ async function main() {
     });
 
     ws.on('close', () => {
+      clearInterval(keepaliveTimer);
+      authedSockets.delete(ws);
       leaveCurrentRoom(ws);
     });
   });
