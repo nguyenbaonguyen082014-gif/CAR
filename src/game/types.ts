@@ -14,7 +14,8 @@ export type MultiplayerMode =
   | 'battle_royale'
   | 'last_man_standing'
   | 'sniper_wars'
-  | 'prop_hunt';
+  | 'prop_hunt'
+  | 'infection';
 
 export type PropDisguiseKind = 'crate' | 'barrel' | 'rock' | 'tree' | 'cone' | 'car_prop';
 
@@ -27,6 +28,7 @@ export interface TeamMemberInfo {
   id: string;
   username: string;
   wantedStars: number;
+  alive: boolean;
 }
 
 export interface TeamInfo {
@@ -43,6 +45,14 @@ export interface TeamInvite {
   fromUsername: string;
 }
 
+export interface TeammateAttackAlert {
+  id: string;
+  victimId: string;
+  victimName: string;
+  attackerName: string;
+  createdAt: number;
+}
+
 export interface RemotePlayerView {
   id: string;
   username: string;
@@ -54,7 +64,7 @@ export interface RemotePlayerView {
   hp: number;
   alive: boolean;
   mode: PlayMode;
-  role: 'fighter' | 'hunter' | 'prop';
+  role: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected';
   propKind: PropDisguiseKind;
   kills: number;
   deaths: number;
@@ -69,6 +79,8 @@ export interface RemotePlayerView {
   vehicleRoll: number;
   vehicleSpeedMph: number;
   ridingWithId: string | null;
+  pvpLockSec?: number;
+  stunSec?: number;
 }
 
 export interface MultiplayerSnapshot {
@@ -82,11 +94,15 @@ export interface MultiplayerSnapshot {
   stormX: number;
   stormZ: number;
   stormRadius: number;
-  myRole: 'fighter' | 'hunter' | 'prop';
+  myRole: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected';
   myPropKind: PropDisguiseKind;
+  infectedCount?: number;
+  survivorCount?: number;
   myId: string | null;
   myTeam: TeamInfo | null;
   pendingInvite: TeamInvite | null;
+  attackAlerts: TeammateAttackAlert[];
+  pvpLockUntil: number;
   ridingWithId: string | null;
   ridingDriverName: string | null;
   ridingVehicleName: string | null;
@@ -336,6 +352,8 @@ export interface HudSnapshot {
   spectating: boolean;
   spectateTargetName: string | null;
   vehiclesEnabled: boolean;
+  infectionRole?: 'survivor' | 'infected' | null;
+  infectionStunSec?: number;
 }
 
 export type PoliceUnitKind = 'car' | 'boat' | 'heli' | 'jet';

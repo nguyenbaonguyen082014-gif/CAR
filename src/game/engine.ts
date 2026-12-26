@@ -35,10 +35,20 @@ import {
   buildWeaponViewModel,
 } from './models';
 import { createProceduralTextures, ProceduralTextures } from './textures';
-import { HudSnapshot, MultiplayerMode, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, ZoneId } from './types';
+import { CharacterDef, HudSnapshot, MultiplayerMode, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, ZoneId } from './types';
 import { AIRPORT_RUNWAY_ZS, CITY_WATER_FEATURES, ObstacleBox, TargetEntity, WorldHandles, buildWorld } from './world';
 
 const VEHICLE_GRAVITY = 9.81; // Real Earth gravity (1 unit = 1m)
+// Scale foot falling physics to player height (2.58 units ≈ 1.75m human) so fall distance,
+// acceleration, airtime, parachute threshold, and damage match real-life proportions.
+const PLAYER_HEIGHT_UNITS = 2.58;
+const REAL_HUMAN_HEIGHT_M = 1.75;
+const WORLD_UNITS_PER_REAL_METER = PLAYER_HEIGHT_UNITS / REAL_HUMAN_HEIGHT_M;
+const PLAYER_GRAVITY = VEHICLE_GRAVITY * WORLD_UNITS_PER_REAL_METER;
+const PLAYER_TERMINAL_VEL = 54 * WORLD_UNITS_PER_REAL_METER;
+const PARACHUTE_SINK_VEL = -5.5 * WORLD_UNITS_PER_REAL_METER;
+const PARACHUTE_DEPLOY_FALL_M = 10;
+const FALL_DAMAGE_START_M = 10;
 const MAX_RAMP_LAUNCH_VY = 38;
 const calcRampLaunchVy = (speed: number, slope: number): number => {
   const raw = Math.max(0, speed) * Math.max(0, slope);
@@ -179,6 +189,13 @@ export class GameEngine {
   private spectateTargetIdx = 0;
   private spectateTargetName: string | null = null;
   private vehiclesEnabled = true;
+  private npcsEnabled = true;
+  private stunTimer = 0;
+  private infectionInfectedCount = 0;
+  private infectionSurvivorCount = 0;
+  private infectionTimerSec = 300;
+  private infectionSkySprite: THREE.Sprite | null = null;
+  private infectionSkyKey = '';
   private deathCause: string | null = null;
   private deathLocation = '';
   private deathAnimTimer = 0;
@@ -218,6 +235,7 @@ export class GameEngine {
   // Grappling hook state & visuals
   private grappleActive = false;
   private grappleTimer = 0;
+  private grappleSafeLandingTimer = 0;
   private grappleTarget = new THREE.Vector3();
   private grappleLine!: THREE.Mesh;
   private grappleAnchor!: THREE.Mesh;
@@ -225,6 +243,8 @@ export class GameEngine {
   // Parachute bailout state & 3D canopy
   private parachuteActive = false;
   private freefallingFromAir = false;
+  private fallStartY: number | null = null;
+  private fallDistance = 0;
   private parachuteGroup = new THREE.Group();
   private parachuteSway = 0;
 
@@ -381,6 +401,32 @@ export class GameEngine {
   }> = [];
   private nextPoliceId = 1;
 
+  // Themed outer-island NPC inhabitants (Cyber robos, Glacier ice tribe, Jungle indigenous; Volcano uninhabited)
+  private islandPeople: Array<{
+    rig: {
+      root: THREE.Group;
+      leftArm: THREE.Group;
+      rightArm: THREE.Group;
+      leftLeg: THREE.Group;
+      rightLeg: THREE.Group;
+    };
+    x: number;
+    z: number;
+    homeX: number;
+    homeZ: number;
+    yaw: number;
+    phase: number;
+    speed: number;
+    span: number;
+    axis: 0 | 1;
+    dir: 1 | -1;
+    stationary: boolean;
+    hp: number;
+    alive: boolean;
+    respawn: number;
+    kind: 'cyber_robo' | 'ice_tribe' | 'jungle_tribe';
+  }> = [];
+
   // Multiplayer state & visuals
   private remotePlayers: RemotePlayerView[] = [];
   private remoteEntries = new Map<
@@ -394,6 +440,10 @@ export class GameEngine {
       vehicleKey: string | null;
       tagSprite: THREE.Sprite;
       tagKey: string;
+      teamHighlight: THREE.Group;
+      teamBeacon: THREE.Mesh;
+      teamMarker: THREE.Sprite;
+      isTeammateHighlighted: boolean;
       targetPos: THREE.Vector3;
       targetYaw: number;
       targetVehiclePitch: number;
@@ -414,7 +464,7 @@ export class GameEngine {
   private ramCooldowns = new Map<string, number>();
   private punchInviteCooldown = 0;
   private weaponLock: number | null = null;
-  private myRole: 'fighter' | 'hunter' | 'prop' = 'fighter';
+  private myRole: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected' = 'fighter';
   private myPropDisguise: PropDisguiseKind | null = null;
   private localPropMesh: THREE.Group | null = null;
   private localPropKind: PropDisguiseKind | null = null;
@@ -683,6 +733,7 @@ export class GameEngine {
     // Populate City & Airport with 100x instanced traffic cars (18,000) & pedestrians (26,000)
     this.spawnNpcTraffic();
     this.spawnNpcPeople();
+    this.spawnIslandPeople();
     this.spawnAmbientHelicopters();
     this.buildLobbyRooms();
 
@@ -1028,6 +1079,27 @@ export class GameEngine {
         const cone = new THREE.Mesh(new THREE.ConeGeometry(1.7, 3.8, 12), new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.5 }));
         cone.position.set(10, 1.9, -10);
         g.add(crate, barrel, cone);
+      } else if (room.id === 'infection') {
+        const bioRing = new THREE.Mesh(
+          new THREE.TorusGeometry(6.4, 0.38, 12, 42),
+          new THREE.MeshBasicMaterial({ color: 0x84cc16, transparent: true, opacity: 0.85 })
+        );
+        bioRing.rotation.x = Math.PI / 2;
+        bioRing.position.set(0, 4.2, -7);
+        const bioCore = new THREE.Mesh(
+          new THREE.OctahedronGeometry(2.4, 0),
+          new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0x84cc16, emissiveIntensity: 0.7, roughness: 0.3 })
+        );
+        bioCore.position.set(0, 4.2, -7);
+        g.add(bioRing, bioCore);
+        for (const [cx, cz] of [[-14, -13], [14, -13], [-14, 12], [14, 12]]) {
+          const barrel = new THREE.Mesh(
+            new THREE.CylinderGeometry(1.4, 1.4, 3.6, 14),
+            new THREE.MeshStandardMaterial({ color: 0x365314, emissive: 0x84cc16, emissiveIntensity: 0.25, roughness: 0.55 })
+          );
+          barrel.position.set(cx, 1.8, cz);
+          g.add(barrel);
+        }
       } else {
         const ring = new THREE.Mesh(new THREE.TorusGeometry(6.2, 0.35, 12, 40), accentMat);
         ring.position.set(0, 4.6, -8);
@@ -1209,11 +1281,32 @@ export class GameEngine {
     this.pushHudSnapshot();
   }
 
-  private applyPlayerDamage(amount: number, cause: string, bypassShield = false) {
+  private applyPlayerDamage(amount: number, cause: string, bypassShield = false, fromInfectedPlayer = false) {
     if (this.dead) return;
+    const isOcean = /ocean|drown|sank/i.test(cause);
+    if (this.mpMode === 'infection' && this.myRole === 'infected' && !isOcean) {
+      // Infected are invincible to everything except the ocean; a normally fatal hit stuns them for 10s!
+      if (this.stunTimer > 0) {
+        this.hp = this.maxHp;
+        this.damageFlash = Math.max(this.damageFlash, 0.2);
+        return;
+      }
+      this.hp = Math.max(0, this.hp - amount);
+      this.damageFlash = Math.max(this.damageFlash, Math.min(1, 0.35 + amount / 100));
+      if (this.hp <= 0) {
+        this.triggerInfectionStun(10, cause);
+      }
+      return;
+    }
     if (!bypassShield && this.shieldTimer > 0) {
       this.setKillFeed('Energy Shield Absorbed Impact!');
       this.damageFlash = Math.max(this.damageFlash, 0.25);
+      return;
+    }
+    if (fromInfectedPlayer && this.mpMode === 'infection' && this.myRole === 'survivor') {
+      // Let the authoritative server 'infected' event convert us instead of entering spectator mode!
+      this.hp = Math.max(1, this.hp - amount);
+      this.damageFlash = Math.max(this.damageFlash, Math.min(1, 0.45 + amount / 100));
       return;
     }
     this.hp = Math.max(0, this.hp - amount);
@@ -1298,6 +1391,7 @@ export class GameEngine {
     this.deathAnimTimer = 0;
     this.clearDeathMarker();
     this.hp = this.maxHp;
+    this.stunTimer = 0;
     this.damageFlash = 0;
     this.screenShake = 0;
     this.boostTimer = 0;
@@ -1339,6 +1433,48 @@ export class GameEngine {
     this.pushHudSnapshot();
   }
 
+  public teleportToTeammate(x: number, y: number, z: number, targetName: string) {
+    if (this.dead) return;
+    this.lobbyMode = null;
+    this.stopGrapple(false);
+    this.stowParachute();
+    this.exitAircraftInternal();
+    this.ridingWithId = null;
+    this.mode = 'foot';
+    this.activeCarIndex = -1;
+    this.activeBikeIndex = -1;
+    this.activeBoatIndex = -1;
+    this.activeAircraftIndex = -1;
+    // Land slightly beside the teammate so players don't stack on top of each other
+    const angle = Math.random() * Math.PI * 2;
+    const tx = x + Math.cos(angle) * 4.5;
+    const tz = z + Math.sin(angle) * 4.5;
+    const floorY = this.roofSurfaceAt(tx, tz, Math.max(y, 0) + 12);
+    const overWater = this.world.isWaterAt(tx, tz);
+    const spawnY = overWater ? Math.max(y, WATER_LEVEL + 6) : Math.max(y, floorY);
+    this.playerPos.set(tx, spawnY, tz);
+    this.playerVel.set(0, 0, 0);
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.visible = !this.firstPerson;
+    this.fpWeaponGroup.visible = this.firstPerson;
+    const heightAboveFloorM = (spawnY - floorY) / WORLD_UNITS_PER_REAL_METER;
+    if (overWater || heightAboveFloorM >= PARACHUTE_DEPLOY_FALL_M) {
+      this.playerGrounded = false;
+      this.freefallingFromAir = true;
+      this.fallStartY = spawnY;
+      this.fallDistance = 0;
+      this.setKillFeed(`Teleported to ${targetName}! Press Space for parachute`);
+    } else {
+      this.playerGrounded = spawnY <= floorY + 0.35;
+      this.setKillFeed(`Teleported to ${targetName}!`);
+    }
+    this.camSmoothPos.set(tx - Math.sin(this.playerYaw) * 12, spawnY + 6, tz - Math.cos(this.playerYaw) * 12);
+    this.camSmoothLook.set(tx, spawnY + 2, tz);
+    this.zone = this.world.getZoneAt(tx, tz);
+    this.sound.playTeleport();
+    this.pushHudSnapshot();
+  }
+
   private applyVehiclesVisibility() {
     const show = this.vehiclesEnabled;
     for (let i = 0; i < this.carRigs.length; i++) {
@@ -1357,8 +1493,8 @@ export class GameEngine {
     for (let i = 0; i < this.aircraftRigs.length; i++) {
       this.aircraftRigs[i].root.visible = show;
     }
-    if (this.npcCarBodyInst) this.npcCarBodyInst.visible = show;
-    if (this.npcCarCabinInst) this.npcCarCabinInst.visible = show;
+    if (this.npcCarBodyInst) this.npcCarBodyInst.visible = show && this.npcsEnabled;
+    if (this.npcCarCabinInst) this.npcCarCabinInst.visible = show && this.npcsEnabled;
 
     if (!show && this.mode !== 'foot') {
       const cur = this.getActivePosition();
@@ -1373,6 +1509,151 @@ export class GameEngine {
       this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
       this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
     }
+  }
+
+  private applyNpcsVisibility() {
+    const showNpcs = this.npcsEnabled;
+    if (this.npcCarBodyInst) this.npcCarBodyInst.visible = showNpcs && this.vehiclesEnabled;
+    if (this.npcCarCabinInst) this.npcCarCabinInst.visible = showNpcs && this.vehiclesEnabled;
+    if (this.npcPedTorsoInst) this.npcPedTorsoInst.visible = showNpcs;
+    if (this.npcPedHeadInst) this.npcPedHeadInst.visible = showNpcs;
+    for (let i = 0; i < this.islandPeople.length; i++) {
+      this.islandPeople[i].rig.root.visible = showNpcs && this.islandPeople[i].alive;
+    }
+    for (let i = 0; i < this.ambientHelis.length; i++) {
+      this.ambientHelis[i].rig.root.visible = showNpcs;
+    }
+    if (!showNpcs) {
+      this.wantedStars = 0;
+      this.wantedKills = 0;
+      this.wantedDecayTimer = 0;
+      this.clearPoliceUnits();
+    }
+  }
+
+  private canUseVehicles(): boolean {
+    if (!this.vehiclesEnabled) return false;
+    if (this.mpMode === 'infection' && this.myRole === 'infected') return false;
+    return true;
+  }
+
+  private ejectFromVehicleToFoot() {
+    if (this.mode === 'foot' && !this.ridingWithId) return;
+    const cur = this.getActivePosition();
+    this.ridingWithId = null;
+    this.exitAircraftInternal();
+    this.mode = 'foot';
+    this.activeCarIndex = -1;
+    this.activeBikeIndex = -1;
+    this.activeBoatIndex = -1;
+    this.activeAircraftIndex = -1;
+    const floorY = this.world.groundHeightAt(cur.x, cur.z);
+    this.playerPos.set(cur.x, Math.max(cur.y, floorY), cur.z);
+    this.playerVel.set(0, 0, 0);
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+    this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
+  }
+
+  public triggerInfectionStun(durationSec = 10, cause = 'Fatal Hit') {
+    if (this.dead) return;
+    this.stunTimer = Math.max(this.stunTimer, durationSec);
+    this.hp = this.maxHp;
+    this.mouseDown = false;
+    this.rightMouseDown = false;
+    this.stopGrapple(false);
+    this.screenShake = Math.max(this.screenShake, 0.85);
+    this.damageFlash = 1.0;
+    this.sound.playExplosion(0.45);
+    this.setKillFeed(`STUNNED for ${Math.ceil(durationSec)}s (${cause}) — Can't move or attack!`);
+    this.pushHudSnapshot();
+  }
+
+  public becomeInfected(byName: string) {
+    this.myRole = 'infected';
+    this.dead = false;
+    this.spectating = false;
+    this.hp = this.maxHp;
+    this.stunTimer = 0;
+    this.wantedStars = 0;
+    this.wantedKills = 0;
+    this.ejectFromVehicleToFoot();
+    this.applyCharacterHighlight(this.playerRig.root, true, 0x84cc16);
+    this.sound.playExplosion(0.55);
+    this.damageFlash = 0.9;
+    this.setKillFeed(`☠ INFECTED by ${byName}! Hunt survivors — ONLY the ocean can kill you!`);
+    this.pushHudSnapshot();
+  }
+
+  public setInfectionStats(infectedCount: number, survivorCount: number, roundTimerSec: number) {
+    this.infectionInfectedCount = infectedCount;
+    this.infectionSurvivorCount = survivorCount;
+    this.infectionTimerSec = roundTimerSec;
+    this.updateInfectionSkyCounter();
+  }
+
+  private updateInfectionSkyCounter() {
+    const show = this.mpMode === 'infection' && !this.lobbyMode;
+    if (!show) {
+      if (this.infectionSkySprite) this.infectionSkySprite.visible = false;
+      return;
+    }
+    if (!this.infectionSkySprite) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1024;
+      canvas.height = 280;
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        fog: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.set(0, 1150, 0);
+      sprite.scale.set(2800, 760, 1);
+      sprite.frustumCulled = false;
+      sprite.userData.canvas = canvas;
+      this.scene.add(sprite);
+      this.infectionSkySprite = sprite;
+    }
+    this.infectionSkySprite.visible = true;
+    const mins = Math.floor(Math.max(0, this.infectionTimerSec) / 60);
+    const secs = Math.floor(Math.max(0, this.infectionTimerSec) % 60);
+    const clock = `${mins}:${String(secs).padStart(2, '0')}`;
+    const key = `${this.infectionInfectedCount}|${this.infectionSurvivorCount}|${clock}`;
+    if (key === this.infectionSkyKey) return;
+    this.infectionSkyKey = key;
+    const canvas = this.infectionSkySprite.userData.canvas as HTMLCanvasElement;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+      ctx.strokeStyle = '#84cc16';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.roundRect(18, 18, canvas.width - 36, canvas.height - 36, 28);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.font = '900 44px sans-serif';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(`INFECTION  ·  ${clock}`, canvas.width / 2, 86);
+
+      ctx.font = '900 76px sans-serif';
+      ctx.fillStyle = '#84cc16';
+      ctx.fillText(`INFECTED: ${this.infectionInfectedCount}`, canvas.width * 0.28, 198);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '800 50px sans-serif';
+      ctx.fillText('VS', canvas.width * 0.5, 194);
+      ctx.font = '900 76px sans-serif';
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(`SURVIVORS: ${this.infectionSurvivorCount}`, canvas.width * 0.73, 198);
+    }
+    const mat = this.infectionSkySprite.material as THREE.SpriteMaterial;
+    if (mat.map) mat.map.needsUpdate = true;
   }
 
   private triggerOceanSink(cause: string, pos: THREE.Vector3) {
@@ -1394,7 +1675,7 @@ export class GameEngine {
   public toggleFirstPerson() {
     this.firstPerson = !this.firstPerson;
     this.playerRig.root.visible = this.mode === 'foot' && !this.firstPerson;
-    this.fpWeaponGroup.visible = this.firstPerson && this.mode === 'foot';
+    this.fpWeaponGroup.visible = this.firstPerson && (this.mode === 'foot' || this.activeWeaponSlot > 1);
     if (this.firstPerson) {
       if (this.mode === 'foot') {
         this.camPitch = THREE.MathUtils.clamp(this.camPitch, -1.25, 1.25);
@@ -1431,8 +1712,8 @@ export class GameEngine {
 
   public selectCar(index: number, enterImmediately = true) {
     if (this.dead) return;
-    if (!this.vehiclesEnabled) {
-      this.setKillFeed('Vehicles are disabled in this gamemode');
+    if (!this.canUseVehicles()) {
+      this.setKillFeed(this.mpMode === 'infection' && this.myRole === 'infected' ? 'Infected cannot use vehicles!' : 'Vehicles are disabled in this gamemode');
       return;
     }
     const safe = ((index % CARS.length) + CARS.length) % CARS.length;
@@ -1481,8 +1762,8 @@ export class GameEngine {
 
   public selectBike(index: number, enterImmediately = true) {
     if (this.dead) return;
-    if (!this.vehiclesEnabled) {
-      this.setKillFeed('Vehicles are disabled in this gamemode');
+    if (!this.canUseVehicles()) {
+      this.setKillFeed(this.mpMode === 'infection' && this.myRole === 'infected' ? 'Infected cannot use vehicles!' : 'Vehicles are disabled in this gamemode');
       return;
     }
     const safe = ((index % MOTORBIKES.length) + MOTORBIKES.length) % MOTORBIKES.length;
@@ -1530,8 +1811,8 @@ export class GameEngine {
 
   public selectBoat(index: number, enterImmediately = true) {
     if (this.dead) return;
-    if (!this.vehiclesEnabled) {
-      this.setKillFeed('Vehicles are disabled in this gamemode');
+    if (!this.canUseVehicles()) {
+      this.setKillFeed(this.mpMode === 'infection' && this.myRole === 'infected' ? 'Infected cannot use vehicles!' : 'Vehicles are disabled in this gamemode');
       return;
     }
     const safe = ((index % BOATS.length) + BOATS.length) % BOATS.length;
@@ -1577,8 +1858,8 @@ export class GameEngine {
 
   public summonAndEnterAircraft(index: number) {
     if (this.dead) return;
-    if (!this.vehiclesEnabled) {
-      this.setKillFeed('Vehicles are disabled in this gamemode');
+    if (!this.canUseVehicles()) {
+      this.setKillFeed(this.mpMode === 'infection' && this.myRole === 'infected' ? 'Infected cannot use vehicles!' : 'Vehicles are disabled in this gamemode');
       return;
     }
     const safe = ((index % AIRCRAFT.length) + AIRCRAFT.length) % AIRCRAFT.length;
@@ -1713,6 +1994,7 @@ export class GameEngine {
     this.fpWeaponMesh.rotation.y = Math.PI;
     this.fpWeaponMesh.scale.setScalar(1.12);
     this.fpWeaponGroup.add(this.fpWeaponMesh);
+    this.fpWeaponGroup.visible = this.firstPerson && (this.mode === 'foot' || this.activeWeaponSlot > 1);
 
     this.sound.playCycle();
     this.pushHudSnapshot();
@@ -1726,7 +2008,7 @@ export class GameEngine {
   }
 
   public triggerUtility() {
-    if (this.dead) return;
+    if (this.dead || this.stunTimer > 0) return;
     const idx = this.activeUtilityIndex;
     const util = UTILITIES[idx];
     if (this.utilityCooldowns[idx] > 0) return;
@@ -1747,7 +2029,7 @@ export class GameEngine {
         break;
       case 'jump_pack':
         if (this.mode === 'foot') {
-          this.playerVel.y = 32;
+          this.playerVel.y = 20;
           this.playerGrounded = false;
         } else if (this.mode === 'car' && this.activeCarIndex >= 0) {
           this.carStates[this.activeCarIndex].velY = 28;
@@ -1833,25 +2115,53 @@ export class GameEngine {
       return;
     }
 
-    this.grappleTarget.copy(camPos).addScaledVector(dir, bestDist);
+    const hitTarget = _v1.copy(camPos).addScaledVector(dir, bestDist);
+    if (this.world.isWaterAt(hitTarget.x, hitTarget.z) && hitTarget.y <= WATER_LEVEL + 1.2) {
+      this.utilityCooldowns[utilIndex] = 0.2;
+      this.setKillFeed('Cannot grapple onto ocean water');
+      return;
+    }
+
+    this.grappleTarget.copy(hitTarget);
     this.grappleActive = true;
-    this.grappleTimer = 1.65;
+    // Scale duration to distance so tall skyscraper grapples don't drop you mid-air
+    this.grappleTimer = THREE.MathUtils.clamp(bestDist / 85 + 0.7, 1.8, 3.6);
+    this.grappleSafeLandingTimer = 0;
+    // Catch and cancel any active fall immediately when grappling
+    this.stowParachute();
+    this.playerVel.y = Math.max(this.playerVel.y, 0);
+    this.fallStartY = this.playerPos.y;
+    this.fallDistance = 0;
     this.grappleAnchor.position.copy(this.grappleTarget);
     this.grappleAnchor.visible = true;
     this.grappleLine.visible = true;
     this.playerGrounded = false;
     this.spawnBurst(this.grappleTarget, 0xfacc15, 8, 10);
     this.sound.playJump();
-    this.setKillFeed('Grappled! Press Space to release');
+    this.setKillFeed('Grappled! Press Space to release safely');
   }
 
   private stopGrapple(withBoost = true) {
+    const wasActive = this.grappleActive;
     this.grappleActive = false;
     this.grappleTimer = 0;
     this.grappleLine.visible = false;
     this.grappleAnchor.visible = false;
-    if (withBoost && this.mode === 'foot') {
-      this.playerVel.y = Math.max(this.playerVel.y, 16);
+    if (wasActive && this.mode === 'foot') {
+      this.playerVel.y = Math.max(0, this.playerVel.y);
+      this.fallStartY = this.playerPos.y;
+      this.fallDistance = 0;
+      this.grappleSafeLandingTimer = 1.5;
+      if (withBoost) {
+        this.playerVel.y = Math.max(this.playerVel.y, 10);
+      }
+      // If releasing high off the ground, allow instant Space parachute deploy right away
+      const floorBelow = this.roofSurfaceAt(this.playerPos.x, this.playerPos.z, this.playerPos.y);
+      const heightAboveFloorM = (this.playerPos.y - floorBelow) / WORLD_UNITS_PER_REAL_METER;
+      if (heightAboveFloorM >= PARACHUTE_DEPLOY_FALL_M && !this.world.isWaterAt(this.playerPos.x, this.playerPos.z)) {
+        this.freefallingFromAir = true;
+        this.setKillFeed('Released high up — press Space anytime for parachute');
+      }
     }
   }
 
@@ -1885,6 +2195,9 @@ export class GameEngine {
   private stowParachute() {
     this.parachuteActive = false;
     this.freefallingFromAir = false;
+    this.fallStartY = null;
+    this.fallDistance = 0;
+    this.grappleSafeLandingTimer = 0;
     this.parachuteGroup.visible = false;
   }
 
@@ -1908,23 +2221,27 @@ export class GameEngine {
       this.playerRig.root.visible = !this.firstPerson;
       this.fpWeaponGroup.visible = this.firstPerson;
       if (midair) {
+        const bailLaunchVy = Math.sqrt(2 * PLAYER_GRAVITY * 25 * WORLD_UNITS_PER_REAL_METER);
+        this.playerVel.set(rightX * 14, bailLaunchVy, rightZ * 14);
         this.playerGrounded = false;
-        this.parachuteActive = true;
+        this.parachuteActive = false;
         this.freefallingFromAir = true;
-        this.parachuteGroup.visible = true;
-        this.parachuteGroup.position.copy(this.playerPos);
-        this.sound.playParachute();
-        this.setKillFeed('Bailed Out of Teammate Aircraft! Parachute Open');
+        this.fallStartY = this.playerPos.y;
+        this.fallDistance = 0;
+        this.parachuteGroup.visible = false;
+        this.sound.playJump();
+        this.setKillFeed('Ejected +25m! Press Space to open parachute');
       } else {
         this.playerVel.set(0, 0, 0);
+        this.stowParachute();
         this.setKillFeed('Exited teammate vehicle');
         this.sound.playCycle();
       }
       this.pushHudSnapshot();
       return;
     }
-    if (!this.vehiclesEnabled) {
-      this.setKillFeed('Vehicles are disabled in this gamemode');
+    if (!this.canUseVehicles()) {
+      this.setKillFeed(this.mpMode === 'infection' && this.myRole === 'infected' ? 'Infected cannot use vehicles!' : 'Vehicles are disabled in this gamemode');
       return;
     }
 
@@ -2037,18 +2354,20 @@ export class GameEngine {
         st.smokeTimer = 0;
 
         const ejectSpeed = Math.min(45, st.speedMph * MPH_TO_WORLD_SPEED * 0.25);
+        const bailLaunchVy = Math.sqrt(2 * PLAYER_GRAVITY * 25 * WORLD_UNITS_PER_REAL_METER);
         this.playerVel.set(
           Math.sin(st.yaw) * ejectSpeed + rightX * 14,
-          4,
+          bailLaunchVy,
           Math.cos(st.yaw) * ejectSpeed + rightZ * 14
         );
         this.playerGrounded = false;
-        this.parachuteActive = true;
+        this.parachuteActive = false;
         this.freefallingFromAir = true;
-        this.parachuteGroup.visible = true;
-        this.parachuteGroup.position.copy(this.playerPos);
-        this.sound.playParachute();
-        this.setKillFeed('Bailed Out! Parachute Deployed (Space cut/re-open)');
+        this.fallStartY = this.playerPos.y;
+        this.fallDistance = 0;
+        this.parachuteGroup.visible = false;
+        this.sound.playJump();
+        this.setKillFeed('Ejected +25m! Press Space to open parachute');
       } else {
         this.playerVel.set(0, 0, 0);
         this.stowParachute();
@@ -2260,7 +2579,7 @@ export class GameEngine {
         e.preventDefault();
         this.toggleFirstPerson();
       } else if (code === 'Space' && !wasDown && this.playerGrounded) {
-        this.playerVel.y = 16.5;
+        this.playerVel.y = 9.5;
         this.playerGrounded = false;
         this.sound.playJump();
       }
@@ -2287,7 +2606,7 @@ export class GameEngine {
     if (code === 'Digit0' && !wasDown) {
       this.triggerUtility();
     }
-    if (this.vehiclesEnabled) {
+    if (this.canUseVehicles()) {
       if (code === 'KeyC' && !wasDown) {
         this.selectCar(this.selectedCarIndex, true);
       }
@@ -2330,18 +2649,23 @@ export class GameEngine {
       if (this.grappleActive) {
         this.stopGrapple(true);
         this.sound.playJump();
-      } else if (this.mode === 'foot' && this.freefallingFromAir && !this.playerGrounded) {
+      } else if (this.mode === 'foot' && (this.freefallingFromAir || this.fallDistance >= PARACHUTE_DEPLOY_FALL_M) && !this.playerGrounded) {
+        this.freefallingFromAir = true;
         this.parachuteActive = !this.parachuteActive;
         this.parachuteGroup.visible = this.parachuteActive;
         if (this.parachuteActive) {
+          this.fallStartY = null;
+          this.fallDistance = 0;
           this.sound.playParachute();
-          this.setKillFeed('Parachute Re-Deployed');
+          this.setKillFeed('Parachute Deployed! WASD Glide · Space Cut Chute');
         } else {
+          this.fallStartY = this.playerPos.y;
+          this.fallDistance = 0;
           this.setKillFeed('Parachute Cut — Freefalling!');
         }
         this.pushHudSnapshot();
-      } else if (this.mode === 'foot' && this.playerGrounded) {
-        this.playerVel.y = this.boostTimer > 0 ? 22 : 16.5;
+      } else if (this.mode === 'foot' && this.playerGrounded && this.stunTimer <= 0) {
+        this.playerVel.y = this.boostTimer > 0 ? 12.2 : 9.5;
         this.playerGrounded = false;
         this.sound.playJump();
       } else if (this.mode === 'car' && this.activeCarIndex >= 0 && this.carStates[this.activeCarIndex].grounded) {
@@ -2379,15 +2703,18 @@ export class GameEngine {
           // Fallback freeLookActive handles mouse look cleanly
         }
       }
-      if (this.spectating) return;
+      if (this.spectating || this.stunTimer > 0) return;
       this.mouseDown = !this.lobbyMode;
       if (!this.lobbyMode) {
-        if (this.mode === 'foot') this.fireCurrentWeapon();
-        else if (this.mode === 'aircraft') this.fireAircraftCannon();
+        if (this.mode === 'aircraft') {
+          if (this.activeWeaponSlot > 1) this.fireCurrentWeapon();
+          else this.fireAircraftCannon();
+        } else {
+          this.fireCurrentWeapon();
+        }
       }
     } else if (e.button === 2) {
       this.rightMouseDown = true;
-      if (!this.lobbyMode && !this.spectating && this.mode === 'aircraft') this.dropAircraftBomb();
     }
   }
 
@@ -2421,7 +2748,7 @@ export class GameEngine {
     }
 
     if (dx !== 0 || dy !== 0) {
-      const sens = this.mode === 'foot' && this.rightMouseDown && this.activeWeaponSlot === 6 ? 0.0022 : 0.0048;
+      const sens = this.rightMouseDown && this.activeWeaponSlot === 6 ? 0.0022 : 0.0048;
       this.camYaw -= dx * sens;
       const minPitch = this.firstPerson ? -1.25 : -0.58;
       const maxPitch = this.firstPerson ? 1.25 : 0.95;
@@ -2436,28 +2763,54 @@ export class GameEngine {
 
   // Weapon & Combat Logic
   private fireCurrentWeapon() {
-    if (this.fireCooldown > 0) return;
+    if (this.fireCooldown > 0 || this.stunTimer > 0) return;
     const def = WEAPONS[this.activeWeaponSlot - 1];
     this.fireCooldown = def.fireRate;
     this.sound.playWeapon(def.id);
 
-    const origin = _v1.copy(this.playerPos).add(_v2.set(0, 1.65, 0));
+    const inVehicle = this.mode !== 'foot';
+    const ap = this.getActivePosition();
+    const yOffset =
+      this.mode === 'aircraft' ? 3.1 :
+      this.mode === 'boat' ? 2.7 :
+      this.mode === 'car' ? 2.3 :
+      this.mode === 'bike' ? 2.1 :
+      1.65;
+    const origin = _v1.copy(ap).add(_v2.set(0, yOffset, 0));
+    const fwdOffset =
+      this.mode === 'aircraft' ? 16 :
+      this.mode === 'boat' ? 8.5 :
+      this.mode === 'car' ? 6.5 :
+      this.mode === 'bike' ? 4.2 :
+      1.2;
+    let vehSpeed = 0;
+    if (this.mode === 'aircraft' && this.activeAircraftIndex >= 0) {
+      vehSpeed = Math.abs(this.aircraftStates[this.activeAircraftIndex].speedMph) * MPH_TO_WORLD_SPEED;
+    } else if (this.mode === 'boat' && this.activeBoatIndex >= 0) {
+      vehSpeed = Math.abs(this.boatStates[this.activeBoatIndex].speedMph) * MPH_TO_WORLD_SPEED;
+    } else if (this.mode === 'car' && this.activeCarIndex >= 0) {
+      vehSpeed = Math.abs(this.carStates[this.activeCarIndex].speedMph) * MPH_TO_WORLD_SPEED;
+    } else if (this.mode === 'bike' && this.activeBikeIndex >= 0) {
+      vehSpeed = Math.abs(this.bikeStates[this.activeBikeIndex].speedMph) * MPH_TO_WORLD_SPEED;
+    }
     let dir: THREE.Vector3;
 
     // Aim precisely through center crosshair (3D camera direction including vertical pitch!)
-    if (this.firstPerson || this.pointerLocked || this.freeLookActive || this.rightMouseDown || this.manualLookTimer > 0) {
+    if (inVehicle || this.firstPerson || this.pointerLocked || this.freeLookActive || this.rightMouseDown || this.manualLookTimer > 0) {
       this.camera.getWorldDirection(_fwd).normalize();
-      this.playerYaw = Math.atan2(_fwd.x, _fwd.z);
-      this.playerRig.root.rotation.y = this.playerYaw;
+      if (!inVehicle) {
+        this.playerYaw = Math.atan2(_fwd.x, _fwd.z);
+        this.playerRig.root.rotation.y = this.playerYaw;
+      }
       dir = _fwd;
-      if ((this.firstPerson || this.rightMouseDown) && def.id !== 'fist') {
+      if (!inVehicle && (this.firstPerson || this.rightMouseDown) && def.id !== 'fist') {
         origin.copy(this.camera.position).addScaledVector(dir, 1.4);
       } else {
-        origin.addScaledVector(dir, 1.2);
+        origin.addScaledVector(dir, fwdOffset);
       }
     } else {
       dir = _fwd.set(Math.sin(this.playerYaw), 0, Math.cos(this.playerYaw)).normalize();
-      origin.addScaledVector(dir, 1.2);
+      origin.addScaledVector(dir, fwdOffset);
     }
 
     switch (def.id) {
@@ -2483,6 +2836,17 @@ export class GameEngine {
               this.damageNpcPersonIdx(i, def.damage, 'KO Punch');
               this.spawnBurst(_v3.set(this.npcPedX[i], this.npcPedY[i] + 2.0, this.npcPedZ[i]), 0xfbbf24, 6, 9);
             }
+          }
+        }
+        for (let i = 0; i < this.islandPeople.length; i++) {
+          const ip = this.islandPeople[i];
+          if (!ip.alive) continue;
+          const dx = ip.x - origin.x;
+          const dy = 2.0 - origin.y;
+          const dz = ip.z - origin.z;
+          if (dx * dx + dy * dy + dz * dz < pHitR) {
+            this.damageIslandPerson(i, def.damage, 'KO Punch');
+            this.spawnBurst(_v3.set(ip.x, 2.0, ip.z), ip.kind === 'cyber_robo' ? 0x06b6d4 : 0xfbbf24, 8, 10);
           }
         }
         const cHitR = (NPC_CAR_RADIUS + 4.8) * (NPC_CAR_RADIUS + 4.8);
@@ -2512,7 +2876,7 @@ export class GameEngine {
                 this.onPunchInvite?.(rp.id);
                 this.spawnBurst(_v3.set(rp.x, rp.y + 2.0, rp.z), 0x38bdf8, 8, 8);
               }
-            } else if (!this.isTeammate(rp)) {
+            } else if (!this.isFriendlyTarget(rp)) {
               this.hitMarkerTimer = 0.25;
               this.onRemoteHit?.(rp.id, def.damage, 'Fist');
               this.spawnBurst(_v3.set(rp.x, rp.y + 2.0, rp.z), 0xfbbf24, 8, 9);
@@ -2522,12 +2886,12 @@ export class GameEngine {
         break;
       }
       case 'pistol': {
-        this.spawnProjectile(origin, dir, 130, def.damage, 0.22, 0xfef08a, 'bullet', 0, 2.2);
+        this.spawnProjectile(origin, dir, Math.max(130, vehSpeed + 100), def.damage, 0.22, 0xfef08a, 'bullet', 0, 2.2);
         this.screenShake = Math.max(this.screenShake, 0.1);
         break;
       }
       case 'rpg': {
-        this.spawnProjectile(origin, dir, 68, def.damage, 0.45, 0xef4444, 'rpg', 2.0, 18);
+        this.spawnProjectile(origin, dir, Math.max(68, vehSpeed + 95), def.damage, 0.45, 0xef4444, 'rpg', 2.0, 18);
         this.screenShake = Math.max(this.screenShake, 0.4);
         break;
       }
@@ -2535,17 +2899,18 @@ export class GameEngine {
         for (let i = 0; i < 7; i++) {
           const spread = _v3.set(
             dir.x + (Math.random() - 0.5) * 0.24,
-            (Math.random() - 0.5) * 0.1,
+            dir.y + (Math.random() - 0.5) * 0.1,
             dir.z + (Math.random() - 0.5) * 0.24
           ).normalize();
-          this.spawnProjectile(origin, spread, 105, def.damage, 0.18, 0xf97316, 'bullet', 0, 1.6);
+          this.spawnProjectile(origin, spread, Math.max(105, vehSpeed + 95), def.damage, 0.18, 0xf97316, 'bullet', 0, 1.6);
         }
         this.screenShake = Math.max(this.screenShake, 0.3);
         break;
       }
       case 'grenade': {
-        const launch = dir.clone().multiplyScalar(34);
-        launch.y = THREE.MathUtils.clamp(dir.y * 34 + 9.5, 4, 28);
+        const launchSpeed = Math.max(34, vehSpeed + 36);
+        const launch = dir.clone().multiplyScalar(launchSpeed);
+        launch.y = THREE.MathUtils.clamp(dir.y * launchSpeed + 9.5, 4, Math.max(28, launchSpeed * 0.85));
         const mesh = new THREE.Mesh(this.sphereGeo, new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.4 }));
         mesh.scale.setScalar(0.38);
         mesh.position.copy(origin);
@@ -2567,16 +2932,20 @@ export class GameEngine {
       }
       case 'sniper': {
         this.screenShake = Math.max(this.screenShake, 0.35);
-        this.fireInstantBeam(origin, dir, 320, def.damage, 0x38bdf8, 0.16);
+        this.fireInstantBeam(origin, dir, 40000, def.damage, 0x38bdf8, 0.16);
         break;
       }
       case 'assault_rifle': {
-        const spread = _v3.set(dir.x + (Math.random() - 0.5) * 0.05, (Math.random() - 0.5) * 0.03, dir.z + (Math.random() - 0.5) * 0.05).normalize();
-        this.spawnProjectile(origin, spread, 155, def.damage, 0.2, 0xfacc15, 'bullet', 0, 2.0);
+        const spread = _v3.set(
+          dir.x + (Math.random() - 0.5) * 0.05,
+          dir.y + (Math.random() - 0.5) * 0.03,
+          dir.z + (Math.random() - 0.5) * 0.05
+        ).normalize();
+        this.spawnProjectile(origin, spread, Math.max(155, vehSpeed + 120), def.damage, 0.2, 0xfacc15, 'bullet', 0, 2.0);
         break;
       }
       case 'laser_gun': {
-        this.fireInstantBeam(origin, dir, 210, def.damage, 0x06b6d4, 0.28);
+        this.fireInstantBeam(origin, dir, 40000, def.damage, 0x06b6d4, 0.28);
         break;
       }
       case 'flamethrower': {
@@ -2594,7 +2963,7 @@ export class GameEngine {
         this.scene.add(mesh);
         this.projectiles.push({
           mesh,
-          vel: spread.multiplyScalar(36),
+          vel: spread.multiplyScalar(Math.max(36, vehSpeed + 42)),
           life: 0.65,
           maxLife: 0.65,
           damage: def.damage,
@@ -2665,6 +3034,27 @@ export class GameEngine {
       }
     }
 
+    let hitIslandIdx = -1;
+    const islandRadSq = 3.2 * 3.2;
+    for (let i = 0; i < this.islandPeople.length; i++) {
+      const ip = this.islandPeople[i];
+      if (!ip.alive) continue;
+      const tx = ip.x - origin.x;
+      const ty = 2.1 - origin.y;
+      const tz = ip.z - origin.z;
+      const proj = tx * dir.x + ty * dir.y + tz * dir.z;
+      if (proj < 0 || proj > hitDist) continue;
+      const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
+      if (perpSq <= islandRadSq) {
+        hitDist = proj;
+        hitKind = 'person';
+        hitPedIdx = -1;
+        hitCarIdx = -1;
+        hitTarget = null;
+        hitIslandIdx = i;
+      }
+    }
+
     const policeRadSq = 10 * 10;
     let hitPoliceIdx = -1;
     for (let i = 0; i < this.policeUnits.length; i++) {
@@ -2680,13 +3070,14 @@ export class GameEngine {
         hitDist = proj;
         hitKind = 'target';
         hitTarget = null;
+        hitIslandIdx = -1;
         hitPoliceIdx = i;
       }
     }
 
     let hitRemoteId: string | null = null;
     for (const rp of this.remotePlayers) {
-      if (!rp.alive || this.isTeammate(rp)) continue;
+      if (!rp.alive || this.isFriendlyTarget(rp)) continue;
       const tx = rp.x - origin.x;
       const ty = rp.y + 2.1 - origin.y;
       const tz = rp.z - origin.z;
@@ -2701,6 +3092,7 @@ export class GameEngine {
         hitTarget = null;
         hitCarIdx = -1;
         hitPedIdx = -1;
+        hitIslandIdx = -1;
       }
     }
 
@@ -2711,6 +3103,7 @@ export class GameEngine {
     );
     beamMesh.scale.set(thickness, hitDist, thickness);
     beamMesh.position.copy(origin).addScaledVector(dir, hitDist / 2);
+    beamMesh.frustumCulled = false;
     _q1.setFromUnitVectors(_up, dir);
     beamMesh.quaternion.copy(_q1);
     this.scene.add(beamMesh);
@@ -2729,6 +3122,10 @@ export class GameEngine {
     } else if (hitKind === 'car' && hitCarIdx >= 0) {
       this.damageNpcCarIdx(hitCarIdx, damage);
       this.spawnBurst(end, color, 12, 12);
+    } else if (hitIslandIdx >= 0) {
+      this.damageIslandPerson(hitIslandIdx, damage);
+      const isRobo = this.islandPeople[hitIslandIdx]?.kind === 'cyber_robo';
+      this.spawnBurst(end, isRobo ? 0x06b6d4 : 0xef4444, 12, 12);
     } else if (hitKind === 'person' && hitPedIdx >= 0) {
       this.damageNpcPersonIdx(hitPedIdx, damage);
       this.spawnBurst(end, 0xef4444, 10, 10);
@@ -3062,7 +3459,7 @@ export class GameEngine {
     for (const side of [-1, 1]) {
       const origin = st.pos.clone().addScaledVector(right, side * (isHeli ? 2.6 : 4.5)).addScaledVector(dir, 3.8);
       origin.y -= 0.4;
-      this.fireInstantBeam(origin, dir, isHeli ? 520 : 420, isHeli ? 210 : 160, 0x22d3ee, 0.48);
+      this.fireInstantBeam(origin, dir, 40000, isHeli ? 210 : 160, 0x22d3ee, 0.48);
     }
     this.setKillFeed(isHeli ? 'Gunship Twin Laser!' : 'Twin Laser Cannon!');
   }
@@ -3150,6 +3547,16 @@ export class GameEngine {
         this.npcPedPanic[i] = 4.5;
       }
     }
+    for (let i = 0; i < this.islandPeople.length; i++) {
+      const ip = this.islandPeople[i];
+      if (!ip.alive) continue;
+      const dx = ip.x - pos.x;
+      const dy = 2.0 - pos.y;
+      const dz = ip.z - pos.z;
+      if (dx * dx + dy * dy + dz * dz <= pedR2) {
+        this.damageIslandPerson(i, damage);
+      }
+    }
     for (let i = this.policeUnits.length - 1; i >= 0; i--) {
       const pu = this.policeUnits[i];
       const rad = pu.kind === 'jet' ? 14 : pu.kind === 'heli' ? 12 : 10;
@@ -3158,7 +3565,7 @@ export class GameEngine {
       }
     }
     for (const rp of this.remotePlayers) {
-      if (!rp.alive || this.isTeammate(rp)) continue;
+      if (!rp.alive || this.isFriendlyTarget(rp)) continue;
       const dist = Math.hypot(rp.x - pos.x, rp.y - pos.y, rp.z - pos.z);
       if (dist <= radius + 4.0) {
         const falloff = Math.max(0.25, 1 - dist / (radius + 4.0));
@@ -3343,6 +3750,361 @@ export class GameEngine {
           0xef4444,
           6,
           14
+        );
+      }
+    }
+  }
+
+  private spawnIslandPeople() {
+    type Spec = {
+      x: number;
+      z: number;
+      kind: 'cyber_robo' | 'ice_tribe' | 'jungle_tribe';
+      axis: 0 | 1;
+      span: number;
+      speed: number;
+      variant: number;
+      stationary?: boolean;
+      yaw?: number;
+    };
+    const specs: Spec[] = [];
+    const hash = (n: number) => {
+      const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+      return s - Math.floor(s);
+    };
+
+    // 1. CYBER ISLAND (6800, 6800) — 50 Robots total:
+    //    20 queued (lines of 5 behind each of the 4 recharge stations) + 30 patrolling
+    const rechargeStations = [
+      { x: 6580, z: 6520, queueDirZ: -1, yaw: 0 },
+      { x: 7020, z: 6520, queueDirZ: -1, yaw: 0 },
+      { x: 6580, z: 7080, queueDirZ: 1, yaw: Math.PI },
+      { x: 7020, z: 7080, queueDirZ: 1, yaw: Math.PI },
+    ];
+    rechargeStations.forEach((st, si) => {
+      for (let q = 0; q < 5; q++) {
+        specs.push({
+          x: st.x,
+          z: st.z + st.queueDirZ * (10 + q * 5.4),
+          kind: 'cyber_robo',
+          axis: 1,
+          span: 0,
+          speed: 0,
+          variant: (si + q) % 3,
+          stationary: true,
+          yaw: st.yaw,
+        });
+      }
+    });
+    for (let i = 0; i < 30; i++) {
+      const ang = (i / 30) * Math.PI * 2 + hash(i * 11) * 0.25;
+      const rad = 185 + hash(i * 23 + 3) * 340;
+      const rx = 6800 + Math.cos(ang) * rad;
+      const rz = 6800 + Math.sin(ang) * rad;
+      specs.push({
+        x: rx,
+        z: rz,
+        kind: 'cyber_robo',
+        axis: i % 2 === 0 ? 0 : 1,
+        span: 18 + Math.floor(hash(i * 17) * 20),
+        speed: 5.4 + hash(i * 29) * 1.8,
+        variant: i % 3,
+      });
+    }
+
+    // 2. GLACIER ISLAND (-6800, -6800) — 50 Ice Tribe people:
+    //    44 in the new village (-6180, -6220) + 6 at the original igloo camps
+    const gLegacy: Array<[number, number, 0 | 1, number]> = [
+      [-6385, -6370, 0, 18], [-6415, -6415, 1, 16], [-6350, -6435, 0, 15],
+      [-7155, -6415, 1, 18], [-7210, -6385, 0, 16], [-6410, -7185, 1, 17],
+    ];
+    gLegacy.forEach(([x, z, axis, span], i) => {
+      specs.push({ x, z, kind: 'ice_tribe', axis, span, speed: 4.3 + (i % 3) * 0.3, variant: i % 3 });
+    });
+    for (let i = 0; i < 44; i++) {
+      const ang = (i / 44) * Math.PI * 2 + hash(i * 13 + 7) * 0.22;
+      const rad = 28 + hash(i * 31 + 1) * 90;
+      specs.push({
+        x: -6180 + Math.cos(ang) * rad,
+        z: -6220 + Math.sin(ang) * rad,
+        kind: 'ice_tribe',
+        axis: i % 2 === 0 ? 0 : 1,
+        span: 10 + Math.floor(hash(i * 19 + 4) * 16),
+        speed: 3.8 + hash(i * 37) * 1.5,
+        variant: i % 3,
+      });
+    }
+
+    // 3. JUNGLE ISLAND (-6800, 6800) — 50 Indigenous people:
+    //    45 in the new village (-6180, 6220) + 5 at the original huts / temple steps
+    const jLegacy: Array<[number, number, 0 | 1, number]> = [
+      [-6430, 6425, 0, 16], [-6455, 6475, 1, 15], [-6395, 6465, 0, 14],
+      [-7155, 6430, 1, 18], [-6800, 6600, 0, 22],
+    ];
+    jLegacy.forEach(([x, z, axis, span], i) => {
+      specs.push({ x, z, kind: 'jungle_tribe', axis, span, speed: 4.6 + (i % 3) * 0.25, variant: i % 3 });
+    });
+    for (let i = 0; i < 45; i++) {
+      const ang = (i / 45) * Math.PI * 2 + hash(i * 17 + 9) * 0.22;
+      const rad = 28 + hash(i * 41 + 2) * 90;
+      specs.push({
+        x: -6180 + Math.cos(ang) * rad,
+        z: 6220 + Math.sin(ang) * rad,
+        kind: 'jungle_tribe',
+        axis: i % 2 === 0 ? 0 : 1,
+        span: 10 + Math.floor(hash(i * 23 + 5) * 16),
+        speed: 4.0 + hash(i * 43) * 1.6,
+        variant: i % 3,
+      });
+    }
+
+    // Volcano Island (6800, -6800) — intentionally uninhabited!
+
+    // Shared geometries & materials for smooth performance across all 150 outer-island NPCs
+    const torsoGeo = new THREE.BoxGeometry(0.68, 0.92, 0.42);
+    const headGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+    const armGeo = new THREE.BoxGeometry(0.24, 0.78, 0.24);
+    const legGeo = new THREE.BoxGeometry(0.28, 0.88, 0.28);
+    const visorGeo = new THREE.BoxGeometry(0.46, 0.14, 0.08);
+    const packGeo = new THREE.BoxGeometry(0.56, 0.68, 0.26);
+    const coreGeo = new THREE.BoxGeometry(0.28, 0.2, 0.07);
+    const antennaGeo = new THREE.CylinderGeometry(0.03, 0.03, 0.82, 5);
+    const spearWoodGeo = new THREE.CylinderGeometry(0.045, 0.055, 3.3, 5);
+    const spearTipGeo = new THREE.ConeGeometry(0.1, 0.42, 4);
+    const shoulderGeo = new THREE.BoxGeometry(1.06, 0.22, 0.52);
+    const featherGeo = new THREE.ConeGeometry(0.09, 0.5, 4);
+
+    const roboBodyMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.72, roughness: 0.28 });
+    const roboHeadMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.78, roughness: 0.24 });
+    const roboLimbMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.7, roughness: 0.3 });
+    const roboGlowMats = [
+      new THREE.MeshBasicMaterial({ color: 0x06b6d4 }),
+      new THREE.MeshBasicMaterial({ color: 0xec4899 }),
+      new THREE.MeshBasicMaterial({ color: 0x22c55e }),
+    ];
+
+    const iceSkinMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, roughness: 0.7 });
+    const icePriMats = [
+      new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.72 }),
+      new THREE.MeshStandardMaterial({ color: 0xbae6fd, roughness: 0.72 }),
+      new THREE.MeshStandardMaterial({ color: 0x7dd3fc, roughness: 0.72 }),
+    ];
+    const iceTrimMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.75 });
+    const iceSpearShaftMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.85 });
+    const iceSpearTipMat = new THREE.MeshStandardMaterial({
+      color: 0x7dd3fc,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 0.35,
+      roughness: 0.25,
+    });
+
+    const jungleSkinMat = new THREE.MeshStandardMaterial({ color: 0x9a6440, roughness: 0.78 });
+    const junglePriMats = [
+      new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.82 }),
+      new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.82 }),
+      new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.82 }),
+    ];
+    const jungleLimbMat = new THREE.MeshStandardMaterial({ color: 0x713f12, roughness: 0.85 });
+    const jungleSpearShaftMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.88 });
+    const jungleSpearTipMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, metalness: 0.7, roughness: 0.25 });
+    const featherMats = [
+      new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.75 }),
+      new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.75 }),
+      new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.75 }),
+    ];
+
+    specs.forEach((sp, i) => {
+      const root = new THREE.Group();
+      const leftArm = new THREE.Group();
+      const rightArm = new THREE.Group();
+      const leftLeg = new THREE.Group();
+      const rightLeg = new THREE.Group();
+      leftArm.position.set(-0.48, 1.76, 0);
+      rightArm.position.set(0.48, 1.76, 0);
+      leftLeg.position.set(-0.18, 0.92, 0);
+      rightLeg.position.set(0.18, 0.92, 0);
+
+      let bodyMat: THREE.Material;
+      let headMat: THREE.Material;
+      let limbMat: THREE.Material;
+      if (sp.kind === 'cyber_robo') {
+        bodyMat = roboBodyMat;
+        headMat = roboHeadMat;
+        limbMat = roboLimbMat;
+      } else if (sp.kind === 'ice_tribe') {
+        bodyMat = icePriMats[sp.variant % icePriMats.length];
+        headMat = iceSkinMat;
+        limbMat = iceTrimMat;
+      } else {
+        bodyMat = junglePriMats[sp.variant % junglePriMats.length];
+        headMat = jungleSkinMat;
+        limbMat = jungleLimbMat;
+      }
+
+      const torso = new THREE.Mesh(torsoGeo, bodyMat);
+      torso.position.set(0, 1.38, 0);
+      const head = new THREE.Mesh(headGeo, headMat);
+      head.position.set(0, 2.12, 0);
+      const lArmMesh = new THREE.Mesh(armGeo, limbMat);
+      lArmMesh.position.set(0, -0.36, 0);
+      const rArmMesh = new THREE.Mesh(armGeo, limbMat);
+      rArmMesh.position.set(0, -0.36, 0);
+      const lLegMesh = new THREE.Mesh(legGeo, limbMat);
+      lLegMesh.position.set(0, -0.44, 0);
+      const rLegMesh = new THREE.Mesh(legGeo, limbMat);
+      rLegMesh.position.set(0, -0.44, 0);
+
+      leftArm.add(lArmMesh);
+      rightArm.add(rArmMesh);
+      leftLeg.add(lLegMesh);
+      rightLeg.add(rLegMesh);
+      root.add(torso, head, leftArm, rightArm, leftLeg, rightLeg);
+
+      if (sp.kind === 'cyber_robo') {
+        const glowMat = roboGlowMats[sp.variant % roboGlowMats.length];
+        const visor = new THREE.Mesh(visorGeo, glowMat);
+        visor.position.set(0, 2.15, 0.25);
+        const pack = new THREE.Mesh(packGeo, roboBodyMat);
+        pack.position.set(0, 1.4, -0.34);
+        const core = new THREE.Mesh(coreGeo, glowMat);
+        core.position.set(0, 1.42, -0.48);
+        const ant = new THREE.Mesh(antennaGeo, glowMat);
+        ant.position.set(0.18, 2.66, -0.08);
+        root.add(visor, pack, core, ant);
+      } else {
+        const shaft = new THREE.Mesh(spearWoodGeo, sp.kind === 'ice_tribe' ? iceSpearShaftMat : jungleSpearShaftMat);
+        shaft.position.set(0.05, 0.2, 0.12);
+        shaft.rotation.x = 0.22;
+        const tip = new THREE.Mesh(spearTipGeo, sp.kind === 'ice_tribe' ? iceSpearTipMat : jungleSpearTipMat);
+        tip.position.set(0.05, 1.9, 0.5);
+        tip.rotation.x = 0.22;
+        rightArm.add(shaft, tip);
+
+        if (sp.kind === 'ice_tribe') {
+          const pads = new THREE.Mesh(shoulderGeo, bodyMat);
+          pads.position.set(0, 1.82, 0);
+          root.add(pads);
+        } else {
+          for (let f = -1; f <= 1; f++) {
+            const feather = new THREE.Mesh(featherGeo, featherMats[f + 1]);
+            feather.position.set(f * 0.16, 2.58, -0.06);
+            feather.rotation.z = -f * 0.28;
+            root.add(feather);
+          }
+        }
+      }
+
+      const initYaw = sp.yaw !== undefined ? sp.yaw : sp.axis === 0 ? Math.PI * 0.5 : 0;
+      root.position.set(sp.x, 0, sp.z);
+      root.rotation.y = initYaw;
+      root.visible = this.npcsEnabled;
+      this.scene.add(root);
+
+      this.islandPeople.push({
+        rig: { root, leftArm, rightArm, leftLeg, rightLeg },
+        x: sp.x,
+        z: sp.z,
+        homeX: sp.x,
+        homeZ: sp.z,
+        yaw: initYaw,
+        phase: i * 1.17,
+        speed: sp.speed,
+        span: sp.span,
+        axis: sp.axis,
+        dir: i % 2 === 0 ? 1 : -1,
+        stationary: Boolean(sp.stationary),
+        hp: sp.kind === 'cyber_robo' ? 120 : 80,
+        alive: true,
+        respawn: 0,
+        kind: sp.kind,
+      });
+    });
+  }
+
+  private updateIslandPeople(dt: number) {
+    for (let i = 0; i < this.islandPeople.length; i++) {
+      const ip = this.islandPeople[i];
+      if (!ip.alive) {
+        ip.respawn -= dt;
+        if (ip.respawn <= 0) {
+          ip.alive = true;
+          ip.hp = ip.kind === 'cyber_robo' ? 120 : 80;
+          ip.x = ip.homeX;
+          ip.z = ip.homeZ;
+          ip.rig.root.position.set(ip.x, 0, ip.z);
+          ip.rig.root.visible = this.npcsEnabled;
+        }
+        continue;
+      }
+
+      if (ip.stationary) {
+        // Queued robots waiting behind Cyber recharge stations: gentle idle hum
+        ip.phase += dt * 2.2;
+        ip.rig.leftArm.rotation.x = Math.sin(ip.phase) * 0.06;
+        ip.rig.rightArm.rotation.x = -Math.sin(ip.phase) * 0.06;
+        ip.rig.leftLeg.rotation.x = 0;
+        ip.rig.rightLeg.rotation.x = 0;
+        continue;
+      }
+
+      if (ip.axis === 0) {
+        ip.x += ip.dir * ip.speed * dt;
+        if (ip.x > ip.homeX + ip.span) {
+          ip.x = ip.homeX + ip.span;
+          ip.dir = -1;
+        } else if (ip.x < ip.homeX - ip.span) {
+          ip.x = ip.homeX - ip.span;
+          ip.dir = 1;
+        }
+        ip.yaw = ip.dir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5;
+      } else {
+        ip.z += ip.dir * ip.speed * dt;
+        if (ip.z > ip.homeZ + ip.span) {
+          ip.z = ip.homeZ + ip.span;
+          ip.dir = -1;
+        } else if (ip.z < ip.homeZ - ip.span) {
+          ip.z = ip.homeZ - ip.span;
+          ip.dir = 1;
+        }
+        ip.yaw = ip.dir > 0 ? 0 : Math.PI;
+      }
+
+      ip.phase += dt * ip.speed * 1.4;
+      const swing = Math.sin(ip.phase) * 0.55;
+      ip.rig.leftLeg.rotation.x = swing;
+      ip.rig.rightLeg.rotation.x = -swing;
+      ip.rig.leftArm.rotation.x = -swing * 0.7;
+      ip.rig.rightArm.rotation.x = ip.kind === 'cyber_robo' ? swing * 0.7 : swing * 0.35 - 0.15;
+      ip.rig.root.position.set(ip.x, 0, ip.z);
+      ip.rig.root.rotation.y = ip.yaw;
+    }
+  }
+
+  private damageIslandPerson(idx: number, dmg: number, label?: string) {
+    const ip = this.islandPeople[idx];
+    if (!ip || !ip.alive) return;
+    ip.hp -= dmg;
+    this.hitMarkerTimer = 0.22;
+    this.sound.playHit();
+    if (ip.hp <= 0) {
+      ip.alive = false;
+      ip.respawn = 15;
+      ip.rig.root.visible = false;
+      this.score += 150;
+      this.registerWantedKill();
+      const defaultLabel =
+        ip.kind === 'cyber_robo'
+          ? 'Cyber Robo Down'
+          : ip.kind === 'ice_tribe'
+            ? 'Ice Tribe Member Down'
+            : 'Jungle Warrior Down';
+      this.setKillFeed(`${label ?? defaultLabel} +150`);
+      if (this.particles.length < 220) {
+        this.spawnBurst(
+          _v3.set(ip.x, 2.0, ip.z),
+          ip.kind === 'cyber_robo' ? 0x06b6d4 : 0xef4444,
+          10,
+          16
         );
       }
     }
@@ -4354,6 +5116,7 @@ export class GameEngine {
   }
 
   private updateNpcs(dt: number) {
+    if (!this.npcsEnabled) return;
     const camX = this.camera.position.x;
     const camZ = this.camera.position.z;
     const nearCarR2 = 1600 * 1600;
@@ -4563,6 +5326,14 @@ export class GameEngine {
     this.screenShake = Math.max(0, this.screenShake - dt * 2.4);
     this.damageFlash = Math.max(0, this.damageFlash - dt * 2);
     this.manualLookTimer = Math.max(0, this.manualLookTimer - dt);
+    if (this.stunTimer > 0) {
+      this.stunTimer = Math.max(0, this.stunTimer - dt);
+      if (this.stunTimer === 0) {
+        this.hp = this.maxHp;
+        this.setKillFeed('Stun ended! You can move and attack again.');
+        this.pushHudSnapshot();
+      }
+    }
     if (this.killFeedTimer > 0) {
       this.killFeedTimer -= dt;
       if (this.killFeedTimer <= 0) this.killFeed = null;
@@ -4597,22 +5368,24 @@ export class GameEngine {
       oceanMat.map.offset.y += dt * 0.009;
     }
 
-    // Keep world alive even on start screen showcase orbit
+    // Keep world alive even on start screen showcase orbit (disabled in Infection mode)
     this.updateNpcs(dt);
-    for (const ah of this.ambientHelis) {
-      ah.angle += ah.speed * dt;
-      const x = ah.cx + Math.cos(ah.angle) * ah.radius;
-      const z = ah.cz + Math.sin(ah.angle) * ah.radius;
-      const bob = Math.sin(this.elapsed * 0.9 + ah.radius * 0.01) * 4.5;
-      const dir = ah.speed >= 0 ? 1 : -1;
-      const tx = -Math.sin(ah.angle) * dir;
-      const tz = Math.cos(ah.angle) * dir;
-      ah.rig.root.position.set(x, ah.altitude + bob, z);
-      ah.rig.root.rotation.order = 'YXZ';
-      ah.rig.root.rotation.set(0.14, Math.atan2(tx, tz), -dir * 0.16);
-      if (ah.rig.mainRotor) ah.rig.mainRotor.rotation.y += dt * 18;
-      if (ah.rig.mainRotorRear) ah.rig.mainRotorRear.rotation.y -= dt * 18;
-      if (ah.rig.tailRotor) ah.rig.tailRotor.rotation.x += dt * 24;
+    if (this.npcsEnabled) {
+      for (const ah of this.ambientHelis) {
+        ah.angle += ah.speed * dt;
+        const x = ah.cx + Math.cos(ah.angle) * ah.radius;
+        const z = ah.cz + Math.sin(ah.angle) * ah.radius;
+        const bob = Math.sin(this.elapsed * 0.9 + ah.radius * 0.01) * 4.5;
+        const dir = ah.speed >= 0 ? 1 : -1;
+        const tx = -Math.sin(ah.angle) * dir;
+        const tz = Math.cos(ah.angle) * dir;
+        ah.rig.root.position.set(x, ah.altitude + bob, z);
+        ah.rig.root.rotation.order = 'YXZ';
+        ah.rig.root.rotation.set(0.14, Math.atan2(tx, tz), -dir * 0.16);
+        if (ah.rig.mainRotor) ah.rig.mainRotor.rotation.y += dt * 18;
+        if (ah.rig.mainRotorRear) ah.rig.mainRotorRear.rotation.y -= dt * 18;
+        if (ah.rig.tailRotor) ah.rig.tailRotor.rotation.x += dt * 24;
+      }
     }
 
     // Gentle wave bob on all unoccupied ocean boats
@@ -4800,13 +5573,16 @@ export class GameEngine {
       return;
     }
 
-    // Continuous auto-fire
-    const curWeapon = WEAPONS[this.activeWeaponSlot - 1];
-    if ((this.mouseDown || this.keys.has('KeyF'))) {
-      if (this.mode === 'foot' && (curWeapon.auto || this.mouseDown || this.keys.has('KeyF'))) {
+    // Continuous auto-fire (allowed on foot and inside all vehicles, blocked while stunned!)
+    if (this.stunTimer <= 0 && (this.mouseDown || this.keys.has('KeyF'))) {
+      if (this.mode === 'aircraft') {
+        if (this.keys.has('KeyF') || this.activeWeaponSlot > 1) {
+          this.fireCurrentWeapon();
+        } else {
+          this.fireAircraftCannon();
+        }
+      } else {
         this.fireCurrentWeapon();
-      } else if (this.mode === 'aircraft') {
-        this.fireAircraftCannon();
       }
     }
 
@@ -4829,8 +5605,11 @@ export class GameEngine {
     const ap = this.getActivePosition();
     this.zone = this.world.getZoneAt(ap.x, ap.z);
 
-    // Wanted system & police pursuit AI (cars, boats, helicopters & fighter jets!)
-    this.updatePolice(dt, ap);
+    // Wanted system & police pursuit AI (disabled in Infection mode!)
+    if (this.npcsEnabled) {
+      this.updatePolice(dt, ap);
+      this.updateIslandPeople(dt);
+    }
 
     // Sync multiplayer remote players, Prop Hunt disguise & Battle Royale storm wall
     this.updateMultiplayerVisuals(dt);
@@ -4941,14 +5720,15 @@ export class GameEngine {
       }
     }
 
-    const fwdInput =
+    const stunned = this.stunTimer > 0;
+    const fwdInput = stunned ? 0 :
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
-    const sideInput =
+    const sideInput = stunned ? 0 :
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
 
-    const isSprinting = this.keys.has('ControlLeft') || this.keys.has('ControlRight');
+    const isSprinting = !stunned && (this.keys.has('ControlLeft') || this.keys.has('ControlRight'));
     const overWater = this.world.isWaterAt(this.playerPos.x, this.playerPos.z);
     const inSwim = overWater && this.playerPos.y <= WATER_LEVEL + 0.35;
     this.inWater = inSwim;
@@ -4981,50 +5761,66 @@ export class GameEngine {
       this.walkPhase = THREE.MathUtils.damp(this.walkPhase, 0, 6, dt);
     }
 
+    if (this.grappleSafeLandingTimer > 0 && !this.grappleActive) {
+      this.grappleSafeLandingTimer = Math.max(0, this.grappleSafeLandingTimer - dt);
+    }
+
     // Active Grappling Hook zip pull & live 3D cable update
     if (this.grappleActive) {
       this.grappleTimer -= dt;
+      this.fallStartY = this.playerPos.y;
+      this.fallDistance = 0;
       const toAnchor = _v1.subVectors(this.grappleTarget, this.playerPos);
       const dist = toAnchor.length();
       if (dist < 4.5 || this.grappleTimer <= 0) {
         // Vault slightly upward so reaching a rooftop edge lands cleanly on top
-        this.stopGrapple(true);
+        this.stopGrapple(dist < 4.5 || toAnchor.y > 0);
       } else {
         toAnchor.divideScalar(dist);
-        const pullSpeed = 98;
+        const speedScale = THREE.MathUtils.clamp(dist / 14, 0.45, 1.0);
+        const pullSpeed = 98 * speedScale;
         this.playerPos.addScaledVector(toAnchor, pullSpeed * dt);
         this.playerPos.y += Math.max(0, toAnchor.y * 12 + 4) * dt;
-        this.playerVel.y = Math.max(this.playerVel.y, toAnchor.y * pullSpeed * 0.25);
-        this.playerGrounded = false;
+        // Clamp above solid floor/rooftop while zipping downward so grapple never slams into ground
+        const floorY = this.roofSurfaceAt(this.playerPos.x, this.playerPos.z, this.playerPos.y);
+        if (!this.world.isWaterAt(this.playerPos.x, this.playerPos.z) && this.playerPos.y <= floorY + 0.25 && toAnchor.y < 0) {
+          this.playerPos.y = floorY;
+          this.playerVel.set(0, 0, 0);
+          this.playerGrounded = true;
+          this.stopGrapple(false);
+        } else {
+          this.playerVel.y = Math.max(0, toAnchor.y * pullSpeed * 0.18);
+          this.playerGrounded = false;
 
-        // If near the top ledge of the hooked building, smoothly lift over it
-        for (const o of this.world.obstacles) {
-          if (this.playerPos.y < o.topY - 4.5 || this.playerPos.y > o.topY + 1.0) continue;
-          if (o.shape === 'cylinder' && o.cx !== undefined && o.cz !== undefined) {
-            const topR = (o.topRadius ?? o.radius ?? 0) + 1.6;
-            const dx = this.playerPos.x - o.cx;
-            const dz = this.playerPos.z - o.cz;
-            if (dx * dx + dz * dz <= topR * topR) {
+          // If near the top ledge of the hooked building, smoothly lift over it
+          for (const o of this.world.obstacles) {
+            if (this.playerPos.y < o.topY - 4.5 || this.playerPos.y > o.topY + 1.0) continue;
+            if (o.shape === 'cylinder' && o.cx !== undefined && o.cz !== undefined) {
+              const topR = (o.topRadius ?? o.radius ?? 0) + 1.6;
+              const dx = this.playerPos.x - o.cx;
+              const dz = this.playerPos.z - o.cz;
+              if (dx * dx + dz * dz <= topR * topR) {
+                this.playerPos.y = o.topY + 0.8;
+              }
+            } else if (
+              this.playerPos.x >= o.minX - 1.6 &&
+              this.playerPos.x <= o.maxX + 1.6 &&
+              this.playerPos.z >= o.minZ - 1.6 &&
+              this.playerPos.z <= o.maxZ + 1.6
+            ) {
               this.playerPos.y = o.topY + 0.8;
             }
-          } else if (
-            this.playerPos.x >= o.minX - 1.6 &&
-            this.playerPos.x <= o.maxX + 1.6 &&
-            this.playerPos.z >= o.minZ - 1.6 &&
-            this.playerPos.z <= o.maxZ + 1.6
-          ) {
-            this.playerPos.y = o.topY + 0.8;
           }
-        }
 
-        // Orient visible yellow grappling cable from player hand/eye to anchor
-        const cableStart = _v2.set(this.playerPos.x, this.playerPos.y + 1.55, this.playerPos.z);
-        const cableVec = _v3.subVectors(this.grappleTarget, cableStart);
-        const cableLen = Math.max(0.2, cableVec.length());
-        this.grappleLine.scale.set(0.09, cableLen, 0.09);
-        this.grappleLine.position.copy(cableStart).addScaledVector(cableVec, 0.5);
-        _q1.setFromUnitVectors(_up, cableVec.normalize());
-        this.grappleLine.quaternion.copy(_q1);
+          // Orient visible yellow grappling cable from player hand/eye to anchor
+          const cableStart = _v2.set(this.playerPos.x, this.playerPos.y + 1.55, this.playerPos.z);
+          const cableVec = _v3.subVectors(this.grappleTarget, cableStart);
+          const cableLen = Math.max(0.2, cableVec.length());
+          this.grappleLine.scale.set(0.09, cableLen, 0.09);
+          this.grappleLine.position.copy(cableStart).addScaledVector(cableVec, 0.5);
+          _q1.setFromUnitVectors(_up, cableVec.normalize());
+          this.grappleLine.quaternion.copy(_q1);
+        }
       }
     } else if (this.parachuteActive) {
       // Smooth parachute glide physics: slow descent, wide air steering, canopy sway
@@ -5040,7 +5836,7 @@ export class GameEngine {
         this.playerPos.z += nz * 16 * dt;
       }
 
-      this.playerVel.y = THREE.MathUtils.damp(this.playerVel.y, -11.5, 4.5, dt);
+      this.playerVel.y = THREE.MathUtils.damp(this.playerVel.y, PARACHUTE_SINK_VEL, 4.5, dt);
       this.playerPos.y += this.playerVel.y * dt;
       const gY = this.roofSurfaceAt(this.playerPos.x, this.playerPos.z, this.playerPos.y);
       if (this.playerPos.y <= gY) {
@@ -5058,9 +5854,20 @@ export class GameEngine {
         this.parachuteGroup.rotation.x = fwdInput * 0.12;
       }
     } else if (!this.lobbyMode) {
-      // Gravity & ground/ramp/rooftop collision (also handles freefall after cutting chute!)
-      const gravity = this.freefallingFromAir ? 32 : 38;
-      this.playerVel.y = Math.max(this.freefallingFromAir ? -56 : -95, this.playerVel.y - gravity * dt);
+      // Track peak altitude in real-life meters scaled to player height
+      if (this.fallStartY === null || this.playerPos.y > this.fallStartY) {
+        this.fallStartY = this.playerPos.y;
+      }
+      this.fallDistance = Math.max(
+        this.fallDistance,
+        (this.fallStartY - this.playerPos.y) / WORLD_UNITS_PER_REAL_METER
+      );
+      if (this.fallDistance >= PARACHUTE_DEPLOY_FALL_M && !this.freefallingFromAir) {
+        this.freefallingFromAir = true;
+        this.setKillFeed(`Falling ${PARACHUTE_DEPLOY_FALL_M}m+! Press Space to open parachute`);
+      }
+
+      this.playerVel.y = Math.max(-PLAYER_TERMINAL_VEL, this.playerVel.y - PLAYER_GRAVITY * dt);
       if (this.freefallingFromAir) {
         this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, 0, 0.7, dt);
         this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, 0, 0.7, dt);
@@ -5077,13 +5884,21 @@ export class GameEngine {
           this.stowParachute();
           this.triggerOceanSink('Drowned in the Ocean (No Boat)', this.playerPos);
           return;
-        } else if (this.freefallingFromAir && Math.abs(this.playerVel.y) > 34) {
-          const impactVy = Math.abs(this.playerVel.y);
-          const fallDmg = Math.min(100, Math.round((impactVy - 28) * 3.8));
-          this.screenShake = Math.max(this.screenShake, 0.85);
-          this.sound.playExplosion(0.5);
-          this.setKillFeed('Hard Landing! Open chute with Space next time');
-          this.applyPlayerDamage(fallDmg, 'Hard Fall Without Parachute');
+        }
+        const totalFallM = this.fallStartY !== null
+          ? Math.max(this.fallDistance, (this.fallStartY - floatFloor) / WORLD_UNITS_PER_REAL_METER)
+          : this.fallDistance;
+        // Starts at 10m (20 HP) and adds 1 HP per 0.5m fallen (shortest fatal drop = 50m -> 100 HP).
+        // Protected during the brief safe-landing grace window right after grappling.
+        if (this.grappleSafeLandingTimer <= 0 && totalFallM >= FALL_DAMAGE_START_M) {
+          const fallDmg = Math.min(100, Math.floor(totalFallM * 2));
+          this.screenShake = Math.max(this.screenShake, Math.min(1.0, 0.35 + fallDmg / 120));
+          this.sound.playExplosion(Math.min(0.75, 0.25 + fallDmg / 160));
+          const displayM = Math.max(FALL_DAMAGE_START_M, Math.round(totalFallM * 2) / 2);
+          this.setKillFeed(`Fall Damage! Fell ${displayM}m (-${fallDmg} HP)`);
+          this.applyPlayerDamage(fallDmg, `Fell ${displayM}m Without Parachute`);
+        } else if (this.grappleSafeLandingTimer > 0 && totalFallM >= FALL_DAMAGE_START_M) {
+          this.setKillFeed('Safe Grapple Landing!');
         }
         this.playerPos.y = floatFloor;
         this.playerVel.set(0, 0, 0);
@@ -5096,7 +5911,7 @@ export class GameEngine {
 
     if (this.lobbyMode) {
       const room = LOBBY_ROOMS[this.lobbyMode];
-      this.playerVel.y = Math.max(-95, this.playerVel.y - 38 * dt);
+      this.playerVel.y = Math.max(-PLAYER_TERMINAL_VEL, this.playerVel.y - PLAYER_GRAVITY * dt);
       this.playerPos.y += this.playerVel.y * dt;
       if (this.playerPos.y <= room.y) {
         this.playerPos.y = room.y;
@@ -6399,7 +7214,7 @@ export class GameEngine {
         eye.y += shakeY * 0.15;
         this.camera.position.copy(eye);
 
-        if (this.manualLookTimer > 0) {
+        if (this.manualLookTimer > 0 || this.rightMouseDown) {
           const cosP = Math.cos(this.camPitch);
           _fwd.set(-Math.sin(this.camYaw) * cosP, -Math.sin(this.camPitch), -Math.cos(this.camYaw) * cosP);
           this.camera.lookAt(_camDesired.copy(eye).add(_fwd));
@@ -6413,7 +7228,8 @@ export class GameEngine {
         }
         this.camSmoothPos.copy(eye);
         this.camSmoothLook.copy(_camDesired);
-        targetFov = 74 + (st.speedMph / 1600) * 18;
+        const isSniper = this.activeWeaponSlot === 6;
+        targetFov = this.rightMouseDown ? (isSniper ? 18 : 42) : 74 + (st.speedMph / 1600) * 18;
       }
 
       if (Math.abs(this.camera.fov - targetFov) > 0.1) {
@@ -6473,9 +7289,13 @@ export class GameEngine {
     } else if (this.activeAircraftIndex >= 0) {
       const st = this.aircraftStates[this.activeAircraftIndex];
       _camTarget.copy(st.pos).add(_v2.set(0, 2.5, 0));
-      dist = 28;
-      height = 9.5;
+      dist = this.rightMouseDown ? 18 : 28;
+      height = this.rightMouseDown ? 6.5 : 9.5;
       targetFov = 66 + (st.speedMph / 1600) * 18;
+    }
+
+    if (this.mode !== 'foot' && this.rightMouseDown) {
+      targetFov = this.activeWeaponSlot === 6 ? (this.mode === 'aircraft' ? 18 : 26) : 46;
     }
 
     const minCamY = this.mode === 'boat' || this.inWater ? WATER_LEVEL + 1.5 : 1.2;
@@ -6642,7 +7462,7 @@ export class GameEngine {
       // Player projectile collision against remote multiplayer players (no friendly fire)
       if (!p.enemy && !explode && p.life > 0 && this.remotePlayers.length > 0) {
         for (const rp of this.remotePlayers) {
-          if (!rp.alive || this.isTeammate(rp)) continue;
+          if (!rp.alive || this.isFriendlyTarget(rp)) continue;
           const r = rp.mode === 'foot' ? 3.2 : 5.4;
           const dist = Math.hypot(p.mesh.position.x - rp.x, p.mesh.position.y - (rp.y + 2.0), p.mesh.position.z - rp.z);
           if (dist <= r + p.radius + 0.6) {
@@ -6736,6 +7556,26 @@ export class GameEngine {
               p.life = 0;
             }
             break;
+          }
+        }
+        if (!explode && p.life > 0) {
+          const ipRadSq = (2.2 + p.radius) * (2.2 + p.radius);
+          for (let ii = 0; ii < this.islandPeople.length; ii++) {
+            const ip = this.islandPeople[ii];
+            if (!ip.alive) continue;
+            const dx = px - ip.x;
+            const dy = py - 2.0;
+            const dz = pz - ip.z;
+            if (dx * dx + dy * dy + dz * dz <= ipRadSq) {
+              if (p.kind === 'bomb' || p.kind === 'rpg' || p.kind === 'missile' || p.kind === 'grenade' || p.kind === 'napalm' || p.kind === 'rocket' || p.kind === 'cluster') {
+                explode = true;
+              } else {
+                this.damageIslandPerson(ii, p.damage);
+                this.spawnBurst(p.mesh.position, ip.kind === 'cyber_robo' ? 0x06b6d4 : 0xef4444, 7, 10);
+                p.life = 0;
+              }
+              break;
+            }
           }
         }
       }
@@ -6890,7 +7730,7 @@ export class GameEngine {
       parachuting: this.parachuteActive,
       freefalling: this.freefallingFromAir && !this.parachuteActive && !this.playerGrounded,
       isSprinting: this.keys.has('ControlLeft') || this.keys.has('ControlRight'),
-      isAiming: this.mode === 'foot' && this.rightMouseDown,
+      isAiming: this.rightMouseDown,
       firstPerson: this.firstPerson,
       inWater: this.inWater,
       damageFlash: this.damageFlash,
@@ -6901,7 +7741,7 @@ export class GameEngine {
       deathLocation: this.deathLocation,
       deathAnimTimer: this.deathAnimTimer,
       deathAnimDuration: this.deathAnimDuration,
-      ammoNote: this.mode === 'aircraft' ? 'W/S Speed · Arrows Pitch/Roll · LMB/L/V/M Fire' : 'LMB Fire · RMB Aim',
+      ammoNote: this.mode === 'aircraft' ? 'Slot 1 Cannon · 2–9/F Weapon · RMB Aim · B/G/N Bombs' : 'LMB/F Fire · RMB Aim · 1–9 Switch',
       wantedStars: this.wantedStars,
       wantedKills: this.wantedKills,
       wantedDecayTimer: this.wantedDecayTimer,
@@ -6912,7 +7752,9 @@ export class GameEngine {
       lobbyMode: this.lobbyMode,
       spectating: this.spectating,
       spectateTargetName: this.spectateTargetName,
-      vehiclesEnabled: this.vehiclesEnabled,
+      vehiclesEnabled: this.canUseVehicles(),
+      infectionRole: this.mpMode === 'infection' && (this.myRole === 'infected' || this.myRole === 'survivor') ? this.myRole : null,
+      infectionStunSec: Math.ceil(this.stunTimer),
     });
   }
 
@@ -6976,13 +7818,31 @@ export class GameEngine {
     this.onLocalDeath = cb;
   }
 
-  public setMultiplayerContext(mode: string, myTeamId: string | null) {
+  public setMultiplayerContext(mode: string, myTeamId: string | null, myRole?: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') {
     this.mpMode = mode;
     this.myTeamId = myTeamId;
-    const allow = mode === 'solo' || mode === 'foa' || mode === 'last_man_standing';
-    if (allow !== this.vehiclesEnabled) {
-      this.vehiclesEnabled = allow;
+    if (myRole) this.myRole = myRole;
+    const isInfection = mode === 'infection';
+    const allowVeh = mode === 'solo' || mode === 'foa' || mode === 'last_man_standing' || isInfection;
+    const allowNpcs = !isInfection;
+    if (allowVeh !== this.vehiclesEnabled) {
+      this.vehiclesEnabled = allowVeh;
       this.applyVehiclesVisibility();
+    }
+    if (allowNpcs !== this.npcsEnabled) {
+      this.npcsEnabled = allowNpcs;
+      this.applyNpcsVisibility();
+    }
+    if (isInfection && this.myRole === 'infected' && (this.mode !== 'foot' || this.ridingWithId)) {
+      this.ejectFromVehicleToFoot();
+    }
+    if (!isInfection && this.infectionSkySprite) {
+      this.infectionSkySprite.visible = false;
+    }
+    if (this.myRole === 'infected' && isInfection) {
+      this.applyCharacterHighlight(this.playerRig.root, true, 0x84cc16);
+    } else {
+      this.applyCharacterHighlight(this.playerRig.root, false);
     }
   }
 
@@ -7020,7 +7880,7 @@ export class GameEngine {
     } else if (this.mode === 'foot') {
       this.playerVel.x += ix * 0.65;
       this.playerVel.z += iz * 0.65;
-      this.playerVel.y = Math.max(this.playerVel.y, 12);
+      this.playerVel.y = Math.max(this.playerVel.y, 8);
       this.playerGrounded = false;
     }
     this.screenShake = Math.max(this.screenShake, 0.75);
@@ -7034,6 +7894,12 @@ export class GameEngine {
 
   private isTeammate(rp: RemotePlayerView): boolean {
     return Boolean(this.myTeamId && rp.teamId && rp.teamId === this.myTeamId);
+  }
+
+  private isFriendlyTarget(rp: RemotePlayerView): boolean {
+    if (this.isTeammate(rp)) return true;
+    if (this.mpMode === 'infection' && rp.role === this.myRole) return true;
+    return false;
   }
 
   private getRemoteVehicleName(rp: RemotePlayerView): string {
@@ -7062,7 +7928,7 @@ export class GameEngine {
     if (absSpeed < 12 || this.remotePlayers.length === 0) return;
     const now = performance.now();
     for (const rp of this.remotePlayers) {
-      if (!rp.alive || this.isTeammate(rp)) continue;
+      if (!rp.alive || this.isFriendlyTarget(rp)) continue;
       if (rp.ridingWithId) continue; // passengers are inside driver's vehicle
       const last = this.ramCooldowns.get(rp.id) ?? 0;
       if (now - last < 300) continue;
@@ -7169,9 +8035,9 @@ export class GameEngine {
     };
   }
 
-  public applyExternalDamage(amount: number, cause: string) {
+  public applyExternalDamage(amount: number, cause: string, fromInfectedPlayer = false) {
     if (!this.started || this.dead) return;
-    this.applyPlayerDamage(amount, cause);
+    this.applyPlayerDamage(amount, cause, false, fromInfectedPlayer);
   }
 
   public setMultiplayerHealth(hp: number, maxHp = 100) {
@@ -7199,7 +8065,7 @@ export class GameEngine {
   public setRemotePlayers(
     players: RemotePlayerView[],
     storm: { active: boolean; x: number; z: number; radius: number },
-    myRole: 'fighter' | 'hunter' | 'prop',
+    myRole: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected',
     myPropDisguise: PropDisguiseKind | null
   ) {
     this.remotePlayers = players;
@@ -7214,6 +8080,8 @@ export class GameEngine {
         this.scene.remove(entry.root);
         (entry.tagSprite.material as THREE.SpriteMaterial).map?.dispose();
         entry.tagSprite.material.dispose();
+        (entry.teamMarker.material as THREE.SpriteMaterial).map?.dispose();
+        entry.teamMarker.material.dispose();
         this.remoteEntries.delete(id);
       }
     }
@@ -7222,7 +8090,9 @@ export class GameEngine {
     for (const rp of players) {
       let entry = this.remoteEntries.get(rp.id);
       const mate = this.isTeammate(rp);
-      const tagColor = mate ? '#22c55e' : rp.role === 'prop' ? '#a855f7' : rp.color;
+      const isInfected = this.mpMode === 'infection' && rp.role === 'infected';
+      const isStunned = isInfected && (rp.stunSec ?? 0) > 0;
+      const tagColor = isStunned ? '#22d3ee' : isInfected ? '#84cc16' : mate ? '#22c55e' : rp.role === 'prop' ? '#a855f7' : rp.color;
       if (!entry) {
         const root = new THREE.Group();
         const charIdx = Math.abs(rp.username.split('').reduce((a, c) => a + c.charCodeAt(0), 0)) % CHARACTERS.length;
@@ -7236,6 +8106,44 @@ export class GameEngine {
         );
         tagSprite.position.set(0, 5.2, 0);
         root.add(tagSprite);
+        // Green highlight aura, vertical beacon & through-wall marker for teammates
+        const teamHighlight = new THREE.Group();
+        const ringGeo = new THREE.RingGeometry(1.75, 2.35, 32);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0x22c55e,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+        ringMesh.rotation.x = -Math.PI / 2;
+        ringMesh.position.y = 0.14;
+        const shellGeo = new THREE.CylinderGeometry(1.45, 1.45, 3.2, 16, 1, true);
+        const shellMat = new THREE.MeshBasicMaterial({
+          color: 0x22c55e,
+          transparent: true,
+          opacity: 0.24,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const shellMesh = new THREE.Mesh(shellGeo, shellMat);
+        shellMesh.position.y = 1.6;
+        const beaconGeo = new THREE.CylinderGeometry(0.16, 0.42, 48, 8, 1, true);
+        const beaconMat = new THREE.MeshBasicMaterial({
+          color: 0x4ade80,
+          transparent: true,
+          opacity: 0.22,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const teamBeacon = new THREE.Mesh(beaconGeo, beaconMat);
+        teamBeacon.position.y = 24;
+        const teamMarker = this.makeTeammateBeaconSprite();
+        teamMarker.position.set(0, 7.6, 0);
+        teamHighlight.add(ringMesh, shellMesh, teamBeacon, teamMarker);
+        teamHighlight.visible = mate;
+        root.add(teamHighlight);
         root.position.set(rp.x, rp.y, rp.z);
         this.scene.add(root);
         entry = {
@@ -7247,6 +8155,10 @@ export class GameEngine {
           vehicleKey: null,
           tagSprite,
           tagKey,
+          teamHighlight,
+          teamBeacon,
+          teamMarker,
+          isTeammateHighlighted: false,
           targetPos: new THREE.Vector3(rp.x, rp.y, rp.z),
           targetYaw: rp.yaw,
           targetVehiclePitch: rp.vehiclePitch,
@@ -7256,6 +8168,18 @@ export class GameEngine {
         };
         this.remoteEntries.set(rp.id, entry);
       }
+      const highlightHex = isStunned ? 0x22d3ee : isInfected ? 0x84cc16 : mate ? 0x22c55e : 0;
+      const shouldHighlight = mate || isInfected;
+      if (entry.isTeammateHighlighted !== shouldHighlight || (shouldHighlight && entry.root.userData.hlHex !== highlightHex)) {
+        entry.isTeammateHighlighted = shouldHighlight;
+        entry.root.userData.hlHex = highlightHex;
+        entry.teamHighlight.visible = shouldHighlight;
+        this.applyCharacterHighlight(entry.charRig.root, shouldHighlight, highlightHex || 0x22c55e);
+        if (entry.teamBeacon.material instanceof THREE.MeshBasicMaterial) {
+          entry.teamBeacon.material.color.setHex(highlightHex || 0x4ade80);
+        }
+      }
+      entry.teamHighlight.visible = shouldHighlight;
       entry.targetPos.set(rp.x, rp.y, rp.z);
       entry.targetYaw = rp.yaw;
       entry.targetVehiclePitch = rp.vehiclePitch;
@@ -7279,11 +8203,15 @@ export class GameEngine {
         if (entry.propMesh) entry.propMesh.visible = false;
         entry.tagSprite.position.set(0, rp.vehicleKind === 'aircraft' ? 10 : 6.8, 0);
         entry.tagSprite.visible = true;
+        entry.teamHighlight.scale.setScalar(rp.vehicleKind === 'aircraft' ? 3.2 : 2.1);
+        entry.teamMarker.position.set(0, rp.vehicleKind === 'aircraft' ? 4.2 : 4.5, 0);
       } else {
         if (entry.vehicleMesh) entry.vehicleMesh.visible = false;
         entry.charRig.root.visible = !isProp && !rp.ridingWithId;
         entry.tagSprite.position.set(0, 5.2, 0);
         entry.tagSprite.visible = !isProp && !rp.ridingWithId;
+        entry.teamHighlight.scale.setScalar(1);
+        entry.teamMarker.position.set(0, 7.6, 0);
         if (isProp) {
           if (entry.propKind !== rp.propKind || !entry.propMesh) {
             if (entry.propMesh) entry.root.remove(entry.propMesh);
@@ -7297,11 +8225,12 @@ export class GameEngine {
         }
       }
 
-      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}|${mate}|${rp.wantedStars}|${rp.vehicleKind}`;
+      const roleTag = isStunned ? `[STUN ${rp.stunSec}s] ` : isInfected ? '[INFECTED] ' : mate ? '[TEAM] ' : '';
+      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}|${mate}|${rp.wantedStars}|${rp.vehicleKind}|${rp.stunSec ?? 0}`;
       if (!isProp && nextTagKey !== entry.tagKey) {
         entry.tagKey = nextTagKey;
         const nextSprite = this.makeNameTagSprite(
-          `${mate ? '[TEAM] ' : ''}${rp.username}${rp.wantedStars > 0 ? ` ★${rp.wantedStars}` : ''}`,
+          `${roleTag}${rp.username}${rp.wantedStars > 0 ? ` ★${rp.wantedStars}` : ''}`,
           Math.round(rp.hp),
           tagColor
         );
@@ -7402,9 +8331,66 @@ export class GameEngine {
     return sp;
   }
 
+  private makeTeammateBeaconSprite(): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.save();
+      ctx.translate(32, 32);
+      ctx.fillStyle = '#22c55e';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(0, -20);
+      ctx.lineTo(18, 0);
+      ctx.lineTo(0, 20);
+      ctx.lineTo(-18, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const sp = new THREE.Sprite(mat);
+    sp.scale.set(2.2, 2.2, 1);
+    return sp;
+  }
+
+  private applyCharacterHighlight(root: THREE.Object3D, enabled: boolean, hex = 0x22c55e) {
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m instanceof THREE.MeshStandardMaterial) {
+          if (enabled) {
+            if (m.userData.origEmissive === undefined) {
+              m.userData.origEmissive = m.emissive.getHex();
+              m.userData.origEmissiveIntensity = m.emissiveIntensity;
+            }
+            m.emissive.setHex(hex);
+            m.emissiveIntensity = 0.55;
+          } else if (m.userData.origEmissive !== undefined) {
+            m.emissive.setHex(m.userData.origEmissive);
+            m.emissiveIntensity = m.userData.origEmissiveIntensity ?? 0;
+          }
+        }
+      }
+    });
+  }
+
   private updateMultiplayerVisuals(dt: number) {
     this.punchInviteCooldown = Math.max(0, this.punchInviteCooldown - dt);
     const alpha = Math.min(1, dt * 14);
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.006);
     for (const entry of this.remoteEntries.values()) {
       entry.root.position.lerp(entry.targetPos, alpha);
       if (entry.vehicleMesh && entry.vehicleMesh.visible) {
@@ -7412,6 +8398,11 @@ export class GameEngine {
         entry.root.rotation.set(entry.targetVehiclePitch, entry.targetVehicleYaw, entry.targetVehicleRoll);
       } else {
         entry.root.rotation.set(0, entry.targetYaw, 0);
+      }
+      if (entry.teamHighlight.visible) {
+        (entry.teamBeacon.material as THREE.MeshBasicMaterial).opacity = 0.14 + pulse * 0.16;
+        const mScale = 2.0 + pulse * 0.45;
+        entry.teamMarker.scale.set(mScale, mScale, 1);
       }
     }
 

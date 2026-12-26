@@ -6,6 +6,7 @@ import {
   Flame,
   Play,
   ShieldAlert,
+  Skull,
   Swords,
   Users,
   X,
@@ -35,6 +36,7 @@ const MODES: Array<{
   { id: 'last_man_standing', name: 'Last Man Standing', desc: 'No storm · last survivor wins', icon: Crown, color: 'text-emerald-400' },
   { id: 'sniper_wars', name: 'Sniper Wars', desc: 'Sniper rifles locked · high damage', icon: Crosshair, color: 'text-sky-400' },
   { id: 'prop_hunt', name: 'Prop Hunt', desc: 'Props disguise · hunters track them', icon: Eye, color: 'text-rose-400' },
+  { id: 'infection', name: 'Infection', desc: '1 infected vs survivors · survive 5:00 · ocean kills infected', icon: Skull, color: 'text-lime-400' },
 ];
 
 const PROPS: Array<{ id: PropDisguiseKind; label: string }> = [
@@ -230,8 +232,24 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: p.color }} />
                     {p.username}
                   </span>
-                  <span className="text-[10px] uppercase text-slate-300">
-                    {p.role === 'fighter' ? (p.alive ? 'alive' : 'out') : p.role}
+                  <span
+                    className={`text-[10px] uppercase font-semibold ${
+                      p.role === 'infected'
+                        ? (p.stunSec ?? 0) > 0
+                          ? 'text-cyan-300'
+                          : 'text-lime-400'
+                        : p.role === 'survivor'
+                          ? 'text-sky-300'
+                          : 'text-slate-300'
+                    }`}
+                  >
+                    {p.role === 'fighter'
+                      ? p.alive
+                        ? 'alive'
+                        : 'out'
+                      : p.role === 'infected' && (p.stunSec ?? 0) > 0
+                        ? `stun ${p.stunSec}s`
+                        : p.role}
                   </span>
                   <span className="font-mono tabular-nums text-[11px] text-amber-300">
                     {p.kills}/{p.deaths}

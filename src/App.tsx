@@ -12,6 +12,7 @@ import {
   RemotePlayerView,
   TeamInfo,
   TeamInvite,
+  TeammateAttackAlert,
   ZoneId,
 } from './game/types';
 import { UTILITIES } from './game/data';
@@ -94,6 +95,8 @@ const INITIAL_MP: MultiplayerSnapshot = {
   myId: null,
   myTeam: null,
   pendingInvite: null,
+  attackAlerts: [],
+  pvpLockUntil: 0,
   ridingWithId: null,
   ridingDriverName: null,
   ridingVehicleName: null,
@@ -234,6 +237,44 @@ export default function App() {
           engineRef.current?.showNotice(`${invite.fromUsername} punched you to join "${invite.teamName}"!`);
         } else if (type === 'team_wiped') {
           engineRef.current?.triggerTeamWipe(String(msg.teammate || 'Teammate'), String(msg.cause || 'Killed while wanted'));
+        } else if (type === 'pvp_lock') {
+          const sec = Math.max(0, Number(msg.remainingSec || 0));
+          const until = sec > 0 ? Date.now() + sec * 1000 : 0;
+          setMp((prev) => ({ ...prev, pvpLockUntil: until }));
+        } else if (type === 'teammate_attacked') {
+          const victimId = String(msg.victimId || '');
+          const victimName = String(msg.victimName || 'Teammate');
+          const attackerName = String(msg.attackerName || 'Another player');
+          const now = Date.now();
+          const alert: TeammateAttackAlert = {
+            id: `${victimId}_${now}`,
+            victimId,
+            victimName,
+            attackerName,
+            createdAt: now,
+          };
+          setMp((prev) => ({
+            ...prev,
+            attackAlerts: [
+              alert,
+              ...prev.attackAlerts.filter((a) => a.victimId !== victimId),
+            ].slice(0, 3),
+          }));
+          engineRef.current?.showNotice(`${victimName} is under attack by ${attackerName}!`);
+        } else if (type === 'team_tp_execute') {
+          engineRef.current?.teleportToTeammate(
+            Number(msg.x || 0),
+            Number(msg.y || 0),
+            Number(msg.z || 0),
+            String(msg.targetName || 'Teammate')
+          );
+          const targetId = String(msg.targetId || '');
+          if (targetId) {
+            setMp((prev) => ({
+              ...prev,
+              attackAlerts: prev.attackAlerts.filter((a) => a.victimId !== targetId),
+            }));
+          }
         } else if (type === 'rammed') {
           engineRef.current?.applyRamImpulse(
             Number(msg.impulseX || 0),
@@ -241,6 +282,15 @@ export default function App() {
             Number(msg.damage || 20),
             String(msg.cause || 'Rammed by Vehicle')
           );
+        } else if (type === 'infected') {
+          const byName = String(msg.by || 'Infected');
+          engineRef.current?.becomeInfected(byName);
+          engineRef.current?.setMultiplayerContext('infection', null, 'infected');
+          setMp((prev) => ({ ...prev, myRole: 'infected' }));
+        } else if (type === 'stunned') {
+          const sec = Math.max(1, Number(msg.durationSec || 10));
+          const byName = String(msg.by || 'Survivor');
+          engineRef.current?.triggerInfectionStun(sec, byName);
         } else if (type === 'joined') {
           const id = String(msg.id || '');
           const mode = String(msg.mode || 'foa') as MultiplayerMode;
@@ -250,8 +300,9 @@ export default function App() {
           inMatchRef.current = true;
           mpModeRef.current = mode;
           lastJoinRef.current = { mode, roomId };
+          const joinedRole = (msg.role as 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') || 'fighter';
           engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
-          engineRef.current?.setMultiplayerContext(mode, null);
+          engineRef.current?.setMultiplayerContext(mode, null, joinedRole);
           if (status === 'lobby') {
             engineRef.current?.enterLobby(mode);
           }
@@ -263,26 +314,36 @@ export default function App() {
             status,
             myTeam: null,
             pendingInvite: null,
+            attackAlerts: [],
+            pvpLockUntil: 0,
             roomId,
-            myRole: (msg.role as 'fighter' | 'hunter' | 'prop') || 'fighter',
+            myRole: joinedRole,
             myPropKind: (msg.propKind as PropDisguiseKind) || 'crate',
           }));
         } else if (type === 'match_started') {
           const mode = String(msg.mode || 'foa') as MultiplayerMode;
+          const startedRole = (msg.role as 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') || 'fighter';
           mpModeRef.current = mode;
           engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
-          engineRef.current?.setMultiplayerContext(mode, null);
+          engineRef.current?.setMultiplayerContext(mode, null, startedRole);
           if (typeof msg.spawnX === 'number' && typeof msg.spawnZ === 'number') {
             engineRef.current?.spawnAt(msg.spawnX, msg.spawnZ, typeof msg.spawnZone === 'string' ? (msg.spawnZone as ZoneId) : undefined);
           } else {
             engineRef.current?.exitLobby('freeway');
             engineRef.current?.startGame();
           }
+          if (mode === 'infection') {
+            engineRef.current?.showNotice(
+              startedRole === 'infected'
+                ? '☠ YOU ARE THE INFECTED! Hunt survivors (only the ocean can kill you)!'
+                : '🛡 SURVIVOR: Survive 5:00! Vehicles enabled · Shoot infected to stun 10s!'
+            );
+          }
           setMp((prev) => ({
             ...prev,
             mode,
             status: 'active',
-            myRole: (msg.role as 'fighter' | 'hunter' | 'prop') || prev.myRole,
+            myRole: startedRole,
             myPropKind: (msg.propKind as PropDisguiseKind) || prev.myPropKind,
           }));
         } else if (type === 'left') {
@@ -296,6 +357,8 @@ export default function App() {
             myId: null,
             myTeam: null,
             pendingInvite: null,
+            attackAlerts: [],
+            pvpLockUntil: 0,
             ridingWithId: null,
             ridingDriverName: null,
             ridingVehicleName: null,
@@ -320,20 +383,28 @@ export default function App() {
           const driver = ridingId ? players.find((p) => p.id === ridingId) : null;
           mpModeRef.current = mode;
 
+          const infectedCount = Number(msg.infectedCount || 0);
+          const survivorCount = Number(msg.survivorCount || 0);
+          const roundTimer = Number(msg.roundTimer || 0);
+
+          const serverPvpSec = me?.pvpLockSec ?? 0;
           setMp((prev) => ({
             ...prev,
             inMatch: inMatchRef.current,
             mode,
             roomId: String(msg.roomId || prev.roomId),
             status,
-            roundTimer: Number(msg.roundTimer || 0),
+            roundTimer,
             winner: typeof msg.winner === 'string' ? msg.winner : null,
             stormX,
             stormZ,
             stormRadius,
             myRole,
             myPropKind,
+            infectedCount,
+            survivorCount,
             myTeam,
+            pvpLockUntil: serverPvpSec > 0 ? Math.max(prev.pvpLockUntil, Date.now() + serverPvpSec * 1000) : 0,
             ridingWithId: ridingId,
             ridingDriverName: driver?.username ?? null,
             ridingVehicleName: driver?.vehicleKind ?? null,
@@ -342,7 +413,10 @@ export default function App() {
 
           const others = players.filter((p) => p.id !== myIdRef.current);
           engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
-          engineRef.current?.setMultiplayerContext(mode, myTeam?.id ?? null);
+          engineRef.current?.setMultiplayerContext(mode, myTeam?.id ?? null, myRole);
+          if (mode === 'infection') {
+            engineRef.current?.setInfectionStats(infectedCount, survivorCount, roundTimer);
+          }
           engineRef.current?.setRemotePlayers(
             others,
             { active: mode === 'battle_royale' && status === 'active', x: stormX, z: stormZ, radius: stormRadius },
@@ -352,7 +426,8 @@ export default function App() {
         } else if (type === 'damaged') {
           const amount = Number(msg.amount || 0);
           const cause = String(msg.cause || 'Multiplayer Hit');
-          engineRef.current?.applyExternalDamage(amount, cause);
+          const fromInfected = Boolean(msg.fromInfected);
+          engineRef.current?.applyExternalDamage(amount, cause, fromInfected);
         } else if (type === 'respawn') {
           engineRef.current?.respawnPlayer(false);
         }
@@ -369,7 +444,17 @@ export default function App() {
           // Transparent reconnect so AFK players stay in their room across proxy blips
           reconnectTimer = window.setTimeout(connectWs, 1500);
         } else {
-          setMp((prev) => ({ ...prev, inMatch: false, myId: null, myTeam: null, pendingInvite: null, players: [], counts: {} }));
+          setMp((prev) => ({
+            ...prev,
+            inMatch: false,
+            myId: null,
+            myTeam: null,
+            pendingInvite: null,
+            attackAlerts: [],
+            pvpLockUntil: 0,
+            players: [],
+            counts: {},
+          }));
           clearEngineMultiplayer();
         }
       };
@@ -471,6 +556,20 @@ export default function App() {
     setMp((prev) => ({ ...prev, pendingInvite: null }));
   };
 
+  const handleTeleportToTeammate = (targetId: string) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'team_tp', targetId }));
+    }
+  };
+
+  const handleDismissAttackAlert = (alertId: string) => {
+    setMp((prev) => ({
+      ...prev,
+      attackAlerts: prev.attackAlerts.filter((a) => a.id !== alertId),
+    }));
+  };
+
   // Start screen flow actions
   const handleStartSingleplayer = (zone: ZoneId) => {
     if (inMatchRef.current) {
@@ -537,6 +636,8 @@ export default function App() {
             onCreateTeam={handleCreateTeam}
             onLeaveTeam={handleLeaveTeam}
             onRespondTeamInvite={handleRespondTeamInvite}
+            onTeleportToTeammate={handleTeleportToTeammate}
+            onDismissAttackAlert={handleDismissAttackAlert}
             onCycleSpectate={() => engineRef.current?.cycleSpectateTarget()}
           />
           {mpOpen && hud.started && !hud.inLobby && (

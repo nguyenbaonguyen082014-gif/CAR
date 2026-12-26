@@ -2204,12 +2204,163 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   obstacles.push({ minX: -6940, maxX: -6660, minZ: -6910, maxZ: -6690, minY: 0, topY: 48 });
   addHelipad(-6800, 48, -6800, 32, true);
 
+  // Glacier: Ice Tribe Igloo Villages, Research Domes, Radar Towers, Ice Arches & Snow Pines
+  const iglooMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.65 });
+  const glacierTimberMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.88 });
+  const fireGlowMat = new THREE.MeshBasicMaterial({ color: 0xfb923c });
+  const steelBlueMat = new THREE.MeshStandardMaterial({ color: 0x0369a1, roughness: 0.35, metalness: 0.45 });
+  const iglooCoords: Array<[number, number, number]> = [
+    [-6420, -6420, 22], [-6340, -6490, 18], [-6480, -6330, 19],
+    [-6290, -6380, 20], [-7180, -6420, 22], [-7260, -6510, 18],
+    [-7120, -6310, 19], [-6360, -7180, 21], [-6450, -7260, 18],
+  ];
+  iglooCoords.forEach(([ix, iz, r]) => {
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), iglooMat);
+    dome.position.set(ix, 0, iz);
+    const door = new THREE.Mesh(new THREE.BoxGeometry(r * 0.65, r * 0.65, r * 0.7), iglooMat);
+    door.position.set(ix, r * 0.32, iz + r * 0.85);
+    const hole = new THREE.Mesh(new THREE.BoxGeometry(r * 0.36, r * 0.42, 1.5), new THREE.MeshBasicMaterial({ color: 0x0f172a }));
+    hole.position.set(ix, r * 0.21, iz + r * 1.2);
+    root.add(dome, door, hole);
+    obstacles.push({ minX: ix - r, maxX: ix + r, minZ: iz - r, maxZ: iz + r, minY: 0, topY: r * 0.9, shape: 'cylinder', cx: ix, cz: iz, radius: r });
+  });
+  // Village campfire rings & ice tribe totem poles
+  const glacierFires: Array<[number, number]> = [[-6385, -6400], [-7180, -6410], [-6410, -7210]];
+  glacierFires.forEach(([fx, fz]) => {
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(8, 9, 1.6, 10), new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.9 }));
+    ring.position.set(fx, 0.8, fz);
+    const flame = new THREE.Mesh(new THREE.ConeGeometry(4.2, 10, 7), fireGlowMat);
+    flame.position.set(fx, 6, fz);
+    const totem = new THREE.Mesh(new THREE.BoxGeometry(4, 28, 4), glacierTimberMat);
+    totem.position.set(fx + 22, 14, fz - 14);
+    const totemCap = new THREE.Mesh(new THREE.BoxGeometry(14, 3.5, 3.5), iceMat);
+    totemCap.position.set(fx + 22, 23, fz - 14);
+    root.add(ring, flame, totem, totemCap);
+    obstacles.push({ minX: fx + 20, maxX: fx + 24, minZ: fz - 16, maxZ: fz - 12, minY: 0, topY: 28 });
+  });
+  // Arctic research domes & hangar bays
+  const arcticDomes: Array<[number, number, number]> = [
+    [-7220, -7220, 68], [-7460, -7140, 48], [-6420, -7560, 52], [-7580, -6420, 50],
+  ];
+  arcticDomes.forEach(([dx, dz, r]) => {
+    const dMesh = new THREE.Mesh(new THREE.SphereGeometry(r, 14, 10, 0, Math.PI * 2, 0, Math.PI / 2), steelBlueMat);
+    dMesh.position.set(dx, 0, dz);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(r * 0.96, 2.2, 8, 24), iceMat);
+    band.rotation.x = Math.PI / 2;
+    band.position.set(dx, 4, dz);
+    root.add(dMesh, band);
+    obstacles.push({ minX: dx - r, maxX: dx + r, minZ: dz - r, maxZ: dz + r, minY: 0, topY: r * 0.92, shape: 'cylinder', cx: dx, cz: dz, radius: r });
+  });
+  // Snow hangar + twin radar towers
+  const glacierHangar = new THREE.Mesh(new THREE.BoxGeometry(180, 44, 110), steelBlueMat);
+  glacierHangar.position.set(-7060, 22, -7080);
+  root.add(glacierHangar);
+  obstacles.push({ minX: -7150, maxX: -6970, minZ: -7135, maxZ: -7025, minY: 0, topY: 44 });
+  [[-6600, -7060], [-7060, -6600]].forEach(([rx, rz]) => {
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(4, 9, 95, 8), steelBlueMat);
+    mast.position.set(rx, 47.5, rz);
+    const dish = new THREE.Mesh(new THREE.CylinderGeometry(24, 6, 10, 12), snowMat);
+    dish.position.set(rx, 98, rz);
+    dish.rotation.x = Math.PI / 3;
+    root.add(mast, dish);
+    obstacles.push({ minX: rx - 9, maxX: rx + 9, minZ: rz - 9, maxZ: rz + 9, minY: 0, topY: 102, shape: 'cylinder', cx: rx, cz: rz, radius: 9 });
+  });
+  // Glacier: Dedicated Ice Tribe Village (-6180, -6220) with Chief's Hall, 12 Igloos, Hearth & Totems
+  const gVilX = -6180;
+  const gVilZ = -6220;
+  const gVilPlaza = new THREE.Mesh(
+    new THREE.CylinderGeometry(188, 192, 0.35, 28),
+    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.85 })
+  );
+  gVilPlaza.position.set(gVilX, 0.12, gVilZ);
+  root.add(gVilPlaza);
+  const gChiefHall = new THREE.Mesh(
+    new THREE.SphereGeometry(34, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2),
+    iglooMat
+  );
+  gChiefHall.position.set(gVilX, 0, gVilZ - 148);
+  const gChiefDoor = new THREE.Mesh(new THREE.BoxGeometry(18, 16, 18), iglooMat);
+  gChiefDoor.position.set(gVilX, 8, gVilZ - 118);
+  const gChiefHole = new THREE.Mesh(new THREE.BoxGeometry(10, 11, 2), new THREE.MeshBasicMaterial({ color: 0x0f172a }));
+  gChiefHole.position.set(gVilX, 5.5, gVilZ - 109);
+  root.add(gChiefHall, gChiefDoor, gChiefHole);
+  obstacles.push({ minX: gVilX - 34, maxX: gVilX + 34, minZ: gVilZ - 182, maxZ: gVilZ - 114, minY: 0, topY: 32, shape: 'cylinder', cx: gVilX, cz: gVilZ - 148, radius: 34 });
+  for (let i = 0; i < 12; i++) {
+    const ang = -Math.PI * 0.25 + (i / 11) * (Math.PI * 1.5);
+    if (Math.abs(Math.sin(ang) + 1) < 0.22) continue;
+    const rad = i % 2 === 0 ? 142 : 162;
+    const ix = gVilX + Math.cos(ang) * rad;
+    const iz = gVilZ + Math.sin(ang) * rad;
+    const ir = 16 + (i % 3) * 3;
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(ir, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), iglooMat);
+    dome.position.set(ix, 0, iz);
+    const doorDirX = (gVilX - ix) / rad;
+    const doorDirZ = (gVilZ - iz) / rad;
+    const door = new THREE.Mesh(new THREE.BoxGeometry(ir * 0.55, ir * 0.55, ir * 0.6), iglooMat);
+    door.position.set(ix + doorDirX * ir * 0.82, ir * 0.28, iz + doorDirZ * ir * 0.82);
+    door.rotation.y = Math.atan2(doorDirX, doorDirZ);
+    root.add(dome, door);
+    obstacles.push({ minX: ix - ir, maxX: ix + ir, minZ: iz - ir, maxZ: iz + ir, minY: 0, topY: ir * 0.9, shape: 'cylinder', cx: ix, cz: iz, radius: ir });
+  }
+  const gVilRing = new THREE.Mesh(new THREE.CylinderGeometry(11, 12, 1.8, 12), new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.9 }));
+  gVilRing.position.set(gVilX, 0.9, gVilZ);
+  const gVilFlame = new THREE.Mesh(new THREE.ConeGeometry(5.8, 14, 7), fireGlowMat);
+  gVilFlame.position.set(gVilX, 8, gVilZ);
+  root.add(gVilRing, gVilFlame);
+  for (const ox of [-36, 36]) {
+    const totem = new THREE.Mesh(new THREE.BoxGeometry(4.5, 34, 4.5), glacierTimberMat);
+    totem.position.set(gVilX + ox, 17, gVilZ - 28);
+    const crystal = new THREE.Mesh(new THREE.ConeGeometry(5, 10, 5), iceMat);
+    crystal.position.set(gVilX + ox, 38, gVilZ - 28);
+    root.add(totem, crystal);
+    obstacles.push({ minX: gVilX + ox - 2.5, maxX: gVilX + ox + 2.5, minZ: gVilZ - 30.5, maxZ: gVilZ - 25.5, minY: 0, topY: 36 });
+  }
+
+  // Snow-capped evergreen pine grove
+  const gPineTrunkGeo = new THREE.CylinderGeometry(2.4, 3.6, 28, 6);
+  const gPineConeGeo = new THREE.ConeGeometry(16, 42, 7);
+  const gPineMat = new THREE.MeshStandardMaterial({ color: 0x1e4d3b, roughness: 0.9 });
+  const gPineCapMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.8 });
+  const gPines: Array<[number, number, number]> = [];
+  for (let i = 0; i < 60; i++) {
+    const ang = seeded(i * 41 + 7) * Math.PI * 2;
+    const r = 420 + seeded(i * 23 + 3) * 1450;
+    const px = -6800 + Math.cos(ang) * r;
+    const pz = -6800 + Math.sin(ang) * r;
+    if (Math.abs(px + 6800) < 62 || Math.abs(pz + 6800) < 62) continue;
+    if (Math.hypot(px + 6385, pz + 6400) < 120 || Math.hypot(px + 7180, pz + 6410) < 120) continue;
+    if (Math.hypot(px - gVilX, pz - gVilZ) < 250) continue;
+    gPines.push([px, pz, 0.8 + seeded(i * 19) * 0.7]);
+  }
+  const gTrunkInst = new THREE.InstancedMesh(gPineTrunkGeo, timberMat, gPines.length);
+  const gLeafInst = new THREE.InstancedMesh(gPineConeGeo, gPineMat, gPines.length);
+  const gCapInst = new THREE.InstancedMesh(new THREE.ConeGeometry(10, 18, 7), gPineCapMat, gPines.length);
+  gPines.forEach(([px, pz, s], idx) => {
+    dummy.position.set(px, 14 * s, pz);
+    dummy.rotation.set(0, idx * 0.8, 0);
+    dummy.scale.set(s, s, s);
+    dummy.updateMatrix();
+    gTrunkInst.setMatrixAt(idx, dummy.matrix);
+    dummy.position.set(px, 34 * s, pz);
+    dummy.updateMatrix();
+    gLeafInst.setMatrixAt(idx, dummy.matrix);
+    dummy.position.set(px, 49 * s, pz);
+    dummy.updateMatrix();
+    gCapInst.setMatrixAt(idx, dummy.matrix);
+  });
+  gTrunkInst.computeBoundingSphere();
+  gLeafInst.computeBoundingSphere();
+  gCapInst.computeBoundingSphere();
+  root.add(gTrunkInst, gLeafInst, gCapInst);
+
   // =========================================================================
-  // 7. VOLCANO ISLAND (6800, 0, -6800) — Magma Caldera & Obsidian Towers
+  // 7. VOLCANO ISLAND (6800, 0, -6800) — Magma Caldera & Obsidian Towers (Uninhabited!)
   // =========================================================================
   addIslandBase(6800, -6800, 4200, 4200, ZONE_SLAB_TOP, 0x3f3f46);
   const basaltMat = new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.9, metalness: 0.12 });
+  const obsidianMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.25, metalness: 0.55 });
   const lavaMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+  const emberCrystalMat = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xea580c, emissiveIntensity: 0.9, roughness: 0.2 });
   const volcanoSlab = new THREE.Mesh(new THREE.BoxGeometry(4200, ZONE_SLAB_THICKNESS, 4200), basaltMat);
   volcanoSlab.position.set(6800, ZONE_SLAB_TOP - ZONE_SLAB_THICKNESS / 2, -6800);
   volcanoSlab.receiveShadow = true;
@@ -2238,16 +2389,77 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     const h = 68 + (i % 4) * 32;
     const sp = new THREE.Mesh(new THREE.BoxGeometry(64, h, 64), basaltMat);
     sp.position.set(tx, h / 2, tz);
-    root.add(sp);
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(70, 6, 70), lavaMat);
+    cap.position.set(tx, h + 2, tz);
+    root.add(sp, cap);
     obstacles.push({ minX: tx - 32, maxX: tx + 32, minZ: tz - 32, maxZ: tz + 32, minY: 0, topY: h });
+  }
+  // Volcano: Obsidian arches, ruined temples, watchtowers & glowing crystal spires (NO people!)
+  [
+    { x: 6800, z: -5780, rotY: 0 },
+    { x: 6800, z: -7820, rotY: 0 },
+    { x: 5780, z: -6800, rotY: Math.PI / 2 },
+    { x: 7820, z: -6800, rotY: Math.PI / 2 },
+  ].forEach(({ x, z, rotY }) => {
+    const grp = new THREE.Group();
+    grp.position.set(x, 0, z);
+    grp.rotation.y = rotY;
+    const leftPillar = new THREE.Mesh(new THREE.BoxGeometry(28, 92, 28), obsidianMat);
+    leftPillar.position.set(-68, 46, 0);
+    const rightPillar = new THREE.Mesh(new THREE.BoxGeometry(28, 92, 28), obsidianMat);
+    rightPillar.position.set(68, 46, 0);
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(176, 22, 34), obsidianMat);
+    lintel.position.set(0, 96, 0);
+    const vein = new THREE.Mesh(new THREE.BoxGeometry(150, 4, 36), lavaMat);
+    vein.position.set(0, 96, 0);
+    grp.add(leftPillar, rightPillar, lintel, vein);
+    root.add(grp);
+    if (rotY === 0) {
+      obstacles.push({ minX: x - 82, maxX: x - 54, minZ: z - 14, maxZ: z + 14, minY: 0, topY: 92 });
+      obstacles.push({ minX: x + 54, maxX: x + 82, minZ: z - 14, maxZ: z + 14, minY: 0, topY: 92 });
+      obstacles.push({ minX: x - 88, maxX: x + 88, minZ: z - 17, maxZ: z + 17, minY: 85, topY: 107 });
+    } else {
+      obstacles.push({ minX: x - 14, maxX: x + 14, minZ: z - 82, maxZ: z - 54, minY: 0, topY: 92 });
+      obstacles.push({ minX: x - 14, maxX: x + 14, minZ: z + 54, maxZ: z + 82, minY: 0, topY: 92 });
+      obstacles.push({ minX: x - 17, maxX: x + 17, minZ: z - 88, maxZ: z + 88, minY: 85, topY: 107 });
+    }
+  });
+  // Ruined volcanic shrines in the 4 outer quadrants
+  [[5650, -5650], [7950, -5650], [5650, -7950], [7950, -7950]].forEach(([sx, sz], idx) => {
+    const base = new THREE.Mesh(new THREE.BoxGeometry(180, 14, 180), basaltMat);
+    base.position.set(sx, 7, sz);
+    const keep = new THREE.Mesh(new THREE.BoxGeometry(110, 88 + (idx % 2) * 32, 110), obsidianMat);
+    keep.position.set(sx, (88 + (idx % 2) * 32) / 2 + 14, sz);
+    const glowBand = new THREE.Mesh(new THREE.BoxGeometry(116, 6, 116), lavaMat);
+    glowBand.position.set(sx, 58, sz);
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(28, 72, 6), emberCrystalMat);
+    spire.position.set(sx, 14 + 88 + (idx % 2) * 32 + 34, sz);
+    root.add(base, keep, glowBand, spire);
+    obstacles.push({ minX: sx - 90, maxX: sx + 90, minZ: sz - 90, maxZ: sz + 90, minY: 0, topY: 14 });
+    obstacles.push({ minX: sx - 55, maxX: sx + 55, minZ: sz - 55, maxZ: sz + 55, minY: 14, topY: 102 + (idx % 2) * 32 });
+  });
+  // Scattered jagged magma crystal formations & basalt rocks
+  for (let i = 0; i < 24; i++) {
+    const ang = seeded(i * 53 + 11) * Math.PI * 2;
+    const rad = 760 + seeded(i * 29 + 5) * 1120;
+    const cx = 6800 + Math.cos(ang) * rad;
+    const cz = -6800 + Math.sin(ang) * rad;
+    if (Math.abs(cx - 6800) < 75 || Math.abs(cz + 6800) < 75) continue;
+    const cr = 18 + (i % 4) * 10;
+    const ch = 46 + (i % 5) * 28;
+    const crys = new THREE.Mesh(new THREE.ConeGeometry(cr, ch, 6), i % 3 === 0 ? emberCrystalMat : obsidianMat);
+    crys.position.set(cx, ch / 2, cz);
+    root.add(crys);
+    obstacles.push({ minX: cx - cr, maxX: cx + cr, minZ: cz - cr, maxZ: cz + cr, minY: 0, topY: ch, shape: 'cylinder', cx, cz, radius: cr, topRadius: 4 });
   }
 
   // =========================================================================
-  // 8. JUNGLE ISLAND (-6800, 0, 6800) — Ancient Pyramid & Emerald Canopy
+  // 8. JUNGLE ISLAND (-6800, 0, 6800) — Ancient Pyramid, Village & Emerald Canopy
   // =========================================================================
   addIslandBase(-6800, 6800, 4200, 4200, ZONE_SLAB_TOP, 0x166534);
   const jungleMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.92 });
   const stoneMat = new THREE.MeshStandardMaterial({ color: 0x78716c, roughness: 0.9 });
+  const thatchMat = new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.92 });
   const jungleSlab = new THREE.Mesh(new THREE.BoxGeometry(4200, ZONE_SLAB_THICKNESS, 4200), jungleMat);
   jungleSlab.position.set(-6800, ZONE_SLAB_TOP - ZONE_SLAB_THICKNESS / 2, 6800);
   jungleSlab.receiveShadow = true;
@@ -2273,16 +2485,112 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     });
   }
   addHelipad(-6800, 120, 6800, 28, true);
+  // Indigenous village stilt-huts, campfires, watchtowers & ancient stone gates
+  const hutCoords: Array<[number, number]> = [
+    [-6460, 6460], [-6370, 6420], [-6520, 6340], [-6340, 6540],
+    [-7160, 6460], [-7250, 6390], [-7120, 6330], [-6420, 7180],
+  ];
+  hutCoords.forEach(([hx, hz]) => {
+    const stilts = new THREE.Mesh(new THREE.CylinderGeometry(16, 18, 8, 8), timberMat);
+    stilts.position.set(hx, 4, hz);
+    const walls = new THREE.Mesh(new THREE.CylinderGeometry(18, 18, 18, 8), new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.9 }));
+    walls.position.set(hx, 17, hz);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(28, 18, 8), thatchMat);
+    roof.position.set(hx, 34, hz);
+    root.add(stilts, walls, roof);
+    obstacles.push({ minX: hx - 18, maxX: hx + 18, minZ: hz - 18, maxZ: hz + 18, minY: 0, topY: 36, shape: 'cylinder', cx: hx, cz: hz, radius: 18 });
+  });
+  [[-6430, 6450], [-7180, 6420]].forEach(([fx, fz]) => {
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(8, 9, 1.5, 10), stoneMat);
+    ring.position.set(fx, 0.75, fz);
+    const flame = new THREE.Mesh(new THREE.ConeGeometry(4.2, 10, 7), fireGlowMat);
+    flame.position.set(fx, 6, fz);
+    const totem = new THREE.Mesh(new THREE.BoxGeometry(5, 32, 5), timberMat);
+    totem.position.set(fx + 26, 16, fz - 16);
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(18, 4, 4), new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.6 }));
+    wing.position.set(fx + 26, 26, fz - 16);
+    root.add(ring, flame, totem, wing);
+    obstacles.push({ minX: fx + 23.5, maxX: fx + 28.5, minZ: fz - 18.5, maxZ: fz - 13.5, minY: 0, topY: 32 });
+  });
+  // Ancient ruined stone shrines in the 4 outer corners
+  [[-5650, 5650], [-7950, 5650], [-5650, 7950], [-7950, 7950]].forEach(([rx, rz]) => {
+    for (let t = 0; t < 3; t++) {
+      const sz = 130 - t * 30;
+      const tier = new THREE.Mesh(new THREE.BoxGeometry(sz, 18, sz), stoneMat);
+      tier.position.set(rx, t * 18 + 9, rz);
+      root.add(tier);
+      obstacles.push({ minX: rx - sz / 2, maxX: rx + sz / 2, minZ: rz - sz / 2, maxZ: rz + sz / 2, minY: t * 18, topY: (t + 1) * 18 });
+    }
+    const pillarL = new THREE.Mesh(new THREE.BoxGeometry(16, 42, 16), stoneMat);
+    pillarL.position.set(rx - 22, 75, rz);
+    const pillarR = new THREE.Mesh(new THREE.BoxGeometry(16, 42, 16), stoneMat);
+    pillarR.position.set(rx + 22, 75, rz);
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(66, 10, 22), stoneMat);
+    cap.position.set(rx, 98, rz);
+    root.add(pillarL, pillarR, cap);
+  });
+  // Jungle: Dedicated Indigenous Village (-6180, 6220) with Chief's Longhouse, 12 Stilt Huts, Council Fire & Totems
+  const jVilX = -6180;
+  const jVilZ = 6220;
+  const jVilPlaza = new THREE.Mesh(
+    new THREE.CylinderGeometry(188, 192, 0.35, 28),
+    new THREE.MeshStandardMaterial({ color: 0x854d0e, roughness: 0.95 })
+  );
+  jVilPlaza.position.set(jVilX, 0.12, jVilZ);
+  root.add(jVilPlaza);
+  const jWallMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.9 });
+  const jChiefBase = new THREE.Mesh(new THREE.BoxGeometry(62, 10, 34), timberMat);
+  jChiefBase.position.set(jVilX, 5, jVilZ - 148);
+  const jChiefWall = new THREE.Mesh(new THREE.BoxGeometry(58, 22, 30), jWallMat);
+  jChiefWall.position.set(jVilX, 21, jVilZ - 148);
+  const jChiefRoof = new THREE.Mesh(new THREE.ConeGeometry(44, 24, 4), thatchMat);
+  jChiefRoof.rotation.y = Math.PI / 4;
+  jChiefRoof.scale.set(1.25, 1, 0.72);
+  jChiefRoof.position.set(jVilX, 44, jVilZ - 148);
+  root.add(jChiefBase, jChiefWall, jChiefRoof);
+  obstacles.push({ minX: jVilX - 31, maxX: jVilX + 31, minZ: jVilZ - 165, maxZ: jVilZ - 131, minY: 0, topY: 36 });
+  for (let i = 0; i < 12; i++) {
+    const ang = -Math.PI * 0.25 + (i / 11) * (Math.PI * 1.5);
+    if (Math.abs(Math.sin(ang) + 1) < 0.22) continue;
+    const rad = i % 2 === 0 ? 142 : 164;
+    const hx = jVilX + Math.cos(ang) * rad;
+    const hz = jVilZ + Math.sin(ang) * rad;
+    const stilts = new THREE.Mesh(new THREE.CylinderGeometry(14, 16, 7, 8), timberMat);
+    stilts.position.set(hx, 3.5, hz);
+    const walls = new THREE.Mesh(new THREE.CylinderGeometry(16, 16, 16, 8), jWallMat);
+    walls.position.set(hx, 15, hz);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(25, 17, 8), thatchMat);
+    roof.position.set(hx, 31, hz);
+    root.add(stilts, walls, roof);
+    obstacles.push({ minX: hx - 16, maxX: hx + 16, minZ: hz - 16, maxZ: hz + 16, minY: 0, topY: 33, shape: 'cylinder', cx: hx, cz: hz, radius: 16 });
+  }
+  const jVilRing = new THREE.Mesh(new THREE.CylinderGeometry(11, 12, 1.8, 12), stoneMat);
+  jVilRing.position.set(jVilX, 0.9, jVilZ);
+  const jVilFlame = new THREE.Mesh(new THREE.ConeGeometry(5.8, 14, 7), fireGlowMat);
+  jVilFlame.position.set(jVilX, 8, jVilZ);
+  root.add(jVilRing, jVilFlame);
+  const jGoldMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.55 });
+  for (const ox of [-38, 38]) {
+    const totem = new THREE.Mesh(new THREE.BoxGeometry(5, 34, 5), timberMat);
+    totem.position.set(jVilX + ox, 17, jVilZ - 26);
+    const wings = new THREE.Mesh(new THREE.BoxGeometry(20, 4.5, 4.5), jGoldMat);
+    wings.position.set(jVilX + ox, 27, jVilZ - 26);
+    root.add(totem, wings);
+    obstacles.push({ minX: jVilX + ox - 2.5, maxX: jVilX + ox + 2.5, minZ: jVilZ - 28.5, maxZ: jVilZ - 23.5, minY: 0, topY: 34 });
+  }
+
   // Dense instanced emerald canopy trees
   const jTrunkGeo = new THREE.CylinderGeometry(3.2, 4.5, 42, 6);
   const jLeafGeo = new THREE.DodecahedronGeometry(26, 1);
   const jTrees: Array<[number, number, number]> = [];
-  for (let i = 0; i < 140; i++) {
+  for (let i = 0; i < 180; i++) {
     const ang = seeded(i * 17) * Math.PI * 2;
-    const r = 340 + seeded(i * 31) * 1650;
+    const r = 360 + seeded(i * 31) * 1650;
     const tx = -6800 + Math.cos(ang) * r;
     const tz = 6800 + Math.sin(ang) * r;
-    if (Math.abs(tx + 6800) < 52 || Math.abs(tz - 6800) < 52) continue;
+    if (Math.abs(tx + 6800) < 58 || Math.abs(tz - 6800) < 58) continue;
+    if (Math.hypot(tx + 6430, tz - 6450) < 110 || Math.hypot(tx + 7180, tz - 6420) < 110) continue;
+    if (Math.hypot(tx - jVilX, tz - jVilZ) < 250) continue;
     jTrees.push([tx, tz, 0.75 + seeded(i * 13) * 0.75]);
   }
   const jTrunkInst = new THREE.InstancedMesh(jTrunkGeo, new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.92 }), jTrees.length);
@@ -2302,7 +2610,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   root.add(jTrunkInst, jLeafInst);
 
   // =========================================================================
-  // 9. CYBER ISLAND (6800, 0, 6800) — Neon Monoliths & Sky-Bridge Grid
+  // 9. CYBER ISLAND (6800, 0, 6800) — Neon Monoliths, Sky-Bridges & Data District
   // =========================================================================
   addIslandBase(6800, 6800, 4200, 4200, ZONE_SLAB_TOP, 0x1e1b4b);
   const cyberGroundMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.65 });
@@ -2313,6 +2621,7 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   root.add(cyberSlab);
   const neonCyan = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
   const neonPink = new THREE.MeshBasicMaterial({ color: 0xd946ef });
+  const neonGreen = new THREE.MeshBasicMaterial({ color: 0x22c55e });
   addRoadSlab(6800, 6800, ROAD_WIDTH * 0.85, 3900, 0.14, tex.asphalt, 0x22d3ee);
   const cybCross = addRoadSlab(6800, 6800, ROAD_WIDTH * 0.85, 3900, 0.145, tex.asphalt, 0xe879f9);
   cybCross.rotation.y = Math.PI / 2;
@@ -2328,7 +2637,9 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
       mono.position.set(bx, bh / 2, bz);
       const trim = new THREE.Mesh(new THREE.BoxGeometry(bw + 6, 6, bd + 6), (gx + gz) % 2 === 0 ? neonCyan : neonPink);
       trim.position.set(bx, bh - 8, bz);
-      root.add(mono, trim);
+      const midTrim = new THREE.Mesh(new THREE.BoxGeometry(bw + 5, 4, bd + 5), (gx + gz) % 2 === 0 ? neonPink : neonCyan);
+      midTrim.position.set(bx, bh * 0.5, bz);
+      root.add(mono, trim, midTrim);
       obstacles.push({ minX: bx - bw / 2, maxX: bx + bw / 2, minZ: bz - bd / 2, maxZ: bz + bd / 2, minY: 0, topY: bh });
       addHelipad(bx, bh, bz, 30, (gx + gz) % 2 === 0);
     }
@@ -2338,8 +2649,103 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
   const cyberHalo = new THREE.Mesh(new THREE.TorusGeometry(130, 6, 12, 40), neonCyan);
   cyberHalo.rotation.x = Math.PI / 2;
   cyberHalo.position.set(6800, 310, 6800);
-  root.add(cyberCore, cyberHalo);
+  const cyberHalo2 = new THREE.Mesh(new THREE.TorusGeometry(165, 5, 12, 40), neonPink);
+  cyberHalo2.rotation.x = Math.PI / 2;
+  cyberHalo2.position.set(6800, 180, 6800);
+  root.add(cyberCore, cyberHalo, cyberHalo2);
   obstacles.push({ minX: 6690, maxX: 6910, minZ: 6690, maxZ: 6910, minY: 0, topY: 420, shape: 'cylinder', cx: 6800, cz: 6800, radius: 110, topRadius: 75 });
+
+  // Cyber: High-altitude Sky-Bridges connecting outer monoliths
+  [
+    { x: 6800, z: 5820, y: 120, rotY: 0, len: 1960 },
+    { x: 6800, z: 7780, y: 120, rotY: 0, len: 1960 },
+    { x: 5820, z: 6800, y: 120, rotY: Math.PI / 2, len: 1960 },
+    { x: 7780, z: 6800, y: 120, rotY: Math.PI / 2, len: 1960 },
+  ].forEach(({ x, z, y, rotY, len }) => {
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(len, 8, 36), cyberGroundMat);
+    deck.position.set(x, y, z);
+    deck.rotation.y = rotY;
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(len, 3, 40), neonCyan);
+    rail.position.set(x, y + 4, z);
+    rail.rotation.y = rotY;
+    root.add(deck, rail);
+  });
+  // Cyber: Neon Arch Gates over all 4 avenues
+  [
+    { x: 6800, z: 5300, rotY: 0, mat: neonCyan },
+    { x: 6800, z: 8300, rotY: 0, mat: neonPink },
+    { x: 5300, z: 6800, rotY: Math.PI / 2, mat: neonPink },
+    { x: 8300, z: 6800, rotY: Math.PI / 2, mat: neonCyan },
+  ].forEach(({ x, z, rotY, mat }) => {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z);
+    g.rotation.y = rotY;
+    const p1 = new THREE.Mesh(new THREE.BoxGeometry(16, 76, 16), cyberGroundMat);
+    p1.position.set(-72, 38, 0);
+    const p2 = new THREE.Mesh(new THREE.BoxGeometry(16, 76, 16), cyberGroundMat);
+    p2.position.set(72, 38, 0);
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(164, 14, 18), cyberGroundMat);
+    bar.position.set(0, 78, 0);
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(156, 4, 20), mat);
+    strip.position.set(0, 78, 0);
+    g.add(p1, p2, bar, strip);
+    root.add(g);
+  });
+  // Cyber: Ground-level server banks, neon data pylons & plaza pods
+  const cyberPodCoords: Array<[number, number, number, number]> = [
+    [6360, 6360, 68, 42], [6520, 6280, 48, 74], [6280, 6520, 52, 58],
+    [7240, 6360, 72, 50], [7120, 6260, 44, 88], [7320, 6540, 58, 46],
+    [6360, 7240, 66, 62], [6260, 7100, 48, 82], [7240, 7240, 74, 54],
+    [7340, 7080, 46, 94], [6480, 7360, 54, 48], [7080, 7360, 60, 64],
+  ];
+  cyberPodCoords.forEach(([px, pz, w, h], idx) => {
+    const pod = new THREE.Mesh(new THREE.BoxGeometry(w, h, w), cyberGroundMat);
+    pod.position.set(px, h / 2, pz);
+    const glowMat = idx % 3 === 0 ? neonCyan : idx % 3 === 1 ? neonPink : neonGreen;
+    const crown = new THREE.Mesh(new THREE.BoxGeometry(w + 4, 4, w + 4), glowMat);
+    crown.position.set(px, h - 3, pz);
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(4, h * 0.8, w + 3), glowMat);
+    fin.position.set(px, h * 0.45, pz);
+    root.add(pod, crown, fin);
+    obstacles.push({ minX: px - w / 2, maxX: px + w / 2, minZ: pz - w / 2, maxZ: pz + w / 2, minY: 0, topY: h });
+  });
+
+  // Cyber: 4 Robot Recharge Stations with glowing charge pads, arch pylons & queue lanes
+  const cyberRechargeStations: Array<{ x: number; z: number; queueDirZ: number; accent: THREE.Material }> = [
+    { x: 6580, z: 6520, queueDirZ: -1, accent: neonGreen },
+    { x: 7020, z: 6520, queueDirZ: -1, accent: neonCyan },
+    { x: 6580, z: 7080, queueDirZ: 1, accent: neonCyan },
+    { x: 7020, z: 7080, queueDirZ: 1, accent: neonPink },
+  ];
+  cyberRechargeStations.forEach(({ x, z, queueDirZ, accent }) => {
+    const pad = new THREE.Mesh(new THREE.CylinderGeometry(11, 12, 0.5, 24), cyberGroundMat);
+    pad.position.set(x, 0.25, z);
+    const padRing = new THREE.Mesh(new THREE.TorusGeometry(10.5, 0.55, 8, 32), accent);
+    padRing.rotation.x = Math.PI / 2;
+    padRing.position.set(x, 0.55, z);
+    const archL = new THREE.Mesh(new THREE.BoxGeometry(2.6, 20, 3.2), cyberGroundMat);
+    archL.position.set(x - 10, 10, z);
+    const archR = new THREE.Mesh(new THREE.BoxGeometry(2.6, 20, 3.2), cyberGroundMat);
+    archR.position.set(x + 10, 10, z);
+    const archTop = new THREE.Mesh(new THREE.BoxGeometry(24, 3.2, 4.4), cyberGroundMat);
+    archTop.position.set(x, 20, z);
+    const glowBar = new THREE.Mesh(new THREE.BoxGeometry(20, 1.4, 5.0), accent);
+    glowBar.position.set(x, 20, z);
+    const core = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.1, 16, 12), accent);
+    core.position.set(x, 8.5, z - queueDirZ * 5.2);
+    const coreCap = new THREE.Mesh(new THREE.OctahedronGeometry(2.2, 0), accent);
+    coreCap.position.set(x, 16.5, z - queueDirZ * 5.2);
+    // Floor queue lane extending behind the station for 5 waiting robots
+    const lane = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.22, 34), cyberGroundMat);
+    lane.position.set(x, 0.14, z + queueDirZ * 24);
+    const laneEdgeL = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.3, 34), accent);
+    laneEdgeL.position.set(x - 3.6, 0.2, z + queueDirZ * 24);
+    const laneEdgeR = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.3, 34), accent);
+    laneEdgeR.position.set(x + 3.6, 0.2, z + queueDirZ * 24);
+    root.add(pad, padRing, archL, archR, archTop, glowBar, core, coreCap, lane, laneEdgeL, laneEdgeR);
+    obstacles.push({ minX: x - 11.3, maxX: x - 8.7, minZ: z - 1.6, maxZ: z + 1.6, minY: 0, topY: 20 });
+    obstacles.push({ minX: x + 8.7, maxX: x + 11.3, minZ: z - 1.6, maxZ: z + 1.6, minY: 0, topY: 20 });
+  });
 
   // Solid raised island land check (EXCLUDES elevated bridges so boats can glide freely underneath!)
   const isIslandLandAt = (x: number, z: number): boolean => {

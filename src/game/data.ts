@@ -21,7 +21,7 @@ export const MPH_TO_WORLD_SPEED = 0.44704; // Exact real-world proportionality: 
 export const DESERT_VILLAGE_CENTER: [number, number] = [-5120, 360];
 
 export interface LobbyRoomDef {
-  id: 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt';
+  id: 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt' | 'infection';
   name: string;
   x: number;
   y: number;
@@ -77,6 +77,17 @@ export const LOBBY_ROOMS: Record<LobbyRoomDef['id'], LobbyRoomDef> = {
     height: 18,
     accent: 0xf43f5e,
     accentHex: '#f43f5e',
+  },
+  infection: {
+    id: 'infection',
+    name: 'Infection Lobby',
+    x: 0,
+    y: 320,
+    z: 16500,
+    halfSize: 28,
+    height: 18,
+    accent: 0x84cc16,
+    accentHex: '#84cc16',
   },
   foa: {
     id: 'foa',

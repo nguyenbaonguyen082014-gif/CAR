@@ -59,6 +59,8 @@ interface GameHudProps {
   onCreateTeam: (name: string) => void;
   onLeaveTeam: () => void;
   onRespondTeamInvite: (teamId: string, accept: boolean) => void;
+  onTeleportToTeammate: (targetId: string) => void;
+  onDismissAttackAlert: (alertId: string) => void;
   onCycleSpectate: () => void;
 }
 
@@ -76,6 +78,7 @@ const MP_MENU_MODES: Array<{
   { id: 'last_man_standing', name: 'Last Man Standing', desc: '1 life · lobby match', icon: Crown, color: 'text-emerald-400' },
   { id: 'sniper_wars', name: 'Sniper Wars', desc: 'Snipers only · lobby match', icon: Crosshair, color: 'text-sky-400' },
   { id: 'prop_hunt', name: 'Prop Hunt', desc: 'Disguise vs hunters · lobby match', icon: Eye, color: 'text-rose-400' },
+  { id: 'infection', name: 'Infection', desc: '1 infected vs server · survive 5:00', icon: Skull, color: 'text-lime-400' },
 ];
 
 function hexToCss(hex: number): string {
@@ -112,6 +115,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   onCreateTeam,
   onLeaveTeam,
   onRespondTeamInvite,
+  onTeleportToTeammate,
+  onDismissAttackAlert,
   onCycleSpectate,
 }) => {
   const [drawer, setDrawer] = useState<DrawerTab>('none');
@@ -119,6 +124,17 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [menuStep, setMenuStep] = useState<StartMenuStep>('root');
   const [creatingTeam, setCreatingTeam] = useState(false);
   const [teamNameDraft, setTeamNameDraft] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasActiveTimers = multiplayer.pvpLockUntil > nowMs || multiplayer.attackAlerts.length > 0;
+  useEffect(() => {
+    if (!hasActiveTimers) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [hasActiveTimers, multiplayer.pvpLockUntil, multiplayer.attackAlerts.length]);
+
+  const pvpLockSec = Math.max(0, Math.ceil((multiplayer.pvpLockUntil - nowMs) / 1000));
 
   useEffect(() => {
     // Keep lobby step in sync if server places us into a non-FFA lobby before match start
@@ -718,8 +734,45 @@ export const GameHud: React.FC<GameHudProps> = ({
           }}
         />
       )}
+      {/* Infection 10s Stun Overlay */}
+      {(hud.infectionStunSec ?? 0) > 0 && (
+        <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center bg-cyan-950/35">
+          <div className="rounded-2xl border-2 border-cyan-400 bg-[#08121f]/92 px-8 py-5 text-center shadow-2xl">
+            <div className="text-3xl font-black tracking-wide text-cyan-300" style={{ fontFamily: 'var(--font-display)' }}>
+              STUNNED · {hud.infectionStunSec}s
+            </div>
+            <div className="mt-1 text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Cannot move or use weapons
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Infection Live Status Badge */}
+      {multiplayer.inMatch && multiplayer.mode === 'infection' && multiplayer.status === 'active' && (
+        <div className="pointer-events-none fixed top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 rounded-xl border border-lime-400/50 bg-[#0c121b]/88 px-4 py-1.5 text-xs shadow-xl">
+          <span
+            className={`font-black uppercase tracking-wider ${
+              hud.infectionRole === 'infected' ? 'text-lime-400' : 'text-sky-300'
+            }`}
+          >
+            {hud.infectionRole === 'infected' ? '☠ INFECTED' : '🛡 SURVIVOR'}
+          </span>
+          <span className="text-slate-500">|</span>
+          <span className="font-mono font-bold text-lime-400">
+            INF {multiplayer.infectedCount ?? 0}
+          </span>
+          <span className="text-[10px] text-slate-400">VS</span>
+          <span className="font-mono font-bold text-sky-300">
+            SUR {multiplayer.survivorCount ?? 0}
+          </span>
+          <span className="text-slate-500">|</span>
+          <span className="font-mono font-bold tabular-nums text-amber-300">
+            {Math.floor(multiplayer.roundTimer / 60)}:{String(multiplayer.roundTimer % 60).padStart(2, '0')}
+          </span>
+        </div>
+      )}
       {/* Center Crosshair / Right-Click ADS Aim / Sniper Scope Reticle */}
-      {hud.mode === 'foot' && hud.isAiming && hud.activeWeaponSlot === 6 ? (
+      {hud.isAiming && hud.activeWeaponSlot === 6 ? (
         <div className="fixed inset-0 pointer-events-none flex items-center justify-center">
           <div className="w-full h-full relative" style={{ background: 'radial-gradient(circle at center, transparent 190px, rgba(6,10,16,0.92) 260px)' }}>
             <div className="absolute left-1/2 top-0 bottom-0 w-[1.5px] -translate-x-1/2 bg-black/85" />
@@ -731,9 +784,9 @@ export const GameHud: React.FC<GameHudProps> = ({
             <div className="absolute left-1/2 top-[calc(50%-36px)] -translate-x-1/2 w-5 h-[1.5px] bg-white/70" />
           </div>
         </div>
-      ) : (hud.mode === 'foot' || hud.mode === 'aircraft') && (
+      ) : (
         <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
-          {hud.mode === 'foot' && hud.isAiming ? (
+          {hud.isAiming ? (
             <div className="relative w-12 h-12 flex items-center justify-center">
               <div className="w-1.5 h-1.5 rounded-full bg-cyan-300" />
               <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[2px] h-3.5 bg-white/95" />
@@ -905,7 +958,8 @@ export const GameHud: React.FC<GameHudProps> = ({
                           py = half + (dy / d) * maxR;
                         }
                         const isMate = Boolean(multiplayer.myTeam && rp.teamId === multiplayer.myTeam.id);
-                        const fill = isMate ? '#22c55e' : rp.color;
+                        const isInf = multiplayer.mode === 'infection' && rp.role === 'infected';
+                        const fill = isInf ? '#84cc16' : isMate ? '#22c55e' : rp.color;
                         if (rp.vehicleKind) {
                           const rotDeg = 180 - (((rp.vehicleYaw * 180) / Math.PI) % 360);
                           return (
@@ -1042,6 +1096,43 @@ export const GameHud: React.FC<GameHudProps> = ({
                           PROTECT WANTED MATE!
                         </div>
                       )}
+                      {pvpLockSec > 0 && (
+                        <div className="rounded bg-amber-500/20 border border-amber-400/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 text-center font-mono tabular-nums">
+                          PvP Mode · No TP ({pvpLockSec}s)
+                        </div>
+                      )}
+                      {multiplayer.myTeam.members.filter((m) => m.id !== multiplayer.myId).length > 0 && (
+                        <div className="flex flex-col gap-1 border-t border-white/10 pt-1">
+                          {multiplayer.myTeam.members
+                            .filter((m) => m.id !== multiplayer.myId)
+                            .map((m) => (
+                              <div key={m.id} className="flex items-center justify-between gap-1">
+                                <span className="flex items-center gap-1 min-w-0 truncate text-[9px] text-emerald-200">
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                      m.alive ? 'bg-emerald-400' : 'bg-slate-500'
+                                    }`}
+                                  />
+                                  <span className="truncate">{m.username}</span>
+                                </span>
+                                <button
+                                  onClick={() => onTeleportToTeammate(m.id)}
+                                  disabled={!m.alive || pvpLockSec > 0 || hud.dead}
+                                  className="cursor-pointer shrink-0 rounded bg-emerald-500/25 hover:bg-emerald-500/45 disabled:opacity-35 disabled:cursor-not-allowed border border-emerald-400/40 px-1.5 py-0.5 text-[8px] font-bold text-emerald-200 transition-colors"
+                                  title={
+                                    pvpLockSec > 0
+                                      ? `Cannot teleport in PvP mode (${pvpLockSec}s)`
+                                      : !m.alive
+                                      ? 'Teammate is down'
+                                      : `Teleport to ${m.username}`
+                                  }
+                                >
+                                  TP
+                                </button>
+                              </div>
+                            ))}
+                        </div>
+                      )}
                       <button
                         onClick={onLeaveTeam}
                         className="cursor-pointer w-full rounded bg-white/10 hover:bg-rose-500/30 border border-white/15 py-0.5 text-[9px] font-semibold text-slate-200 transition-colors"
@@ -1088,6 +1179,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                         <span className="font-semibold text-slate-300">No Team</span>
                         <span className="font-mono text-[9px] text-amber-300">$100k</span>
                       </div>
+                      {pvpLockSec > 0 && (
+                        <div className="rounded bg-amber-500/20 border border-amber-400/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 text-center font-mono tabular-nums">
+                          PvP Mode ({pvpLockSec}s)
+                        </div>
+                      )}
                       <button
                         onClick={() => setCreatingTeam(true)}
                         className="cursor-pointer w-full rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 py-0.5 text-[9px] font-bold text-amber-300 transition-colors"
@@ -1122,6 +1218,38 @@ export const GameHud: React.FC<GameHudProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Teammate Under Attack Alerts with instant Teleport button */}
+              {multiplayer.inMatch &&
+                multiplayer.mode === 'foa' &&
+                multiplayer.attackAlerts
+                  .filter((a) => nowMs - a.createdAt < 15000)
+                  .map((alert) => (
+                    <div
+                      key={alert.id}
+                      className="w-[168px] sm:w-[186px] rounded-lg bg-[#241016]/95 border border-rose-500/65 px-2.5 py-2 flex flex-col gap-1.5 text-[10px] shadow-xl"
+                    >
+                      <div className="font-bold text-rose-300 leading-tight">
+                        <span className="text-emerald-300">{alert.victimName}</span> is under attack by{' '}
+                        <span className="text-white">{alert.attackerName}</span>!
+                      </div>
+                      <div className="grid grid-cols-[1fr_auto] gap-1">
+                        <button
+                          onClick={() => onTeleportToTeammate(alert.victimId)}
+                          disabled={pvpLockSec > 0 || hud.dead}
+                          className="cursor-pointer rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed py-1 px-2 text-[9px] font-bold text-slate-950 transition-colors"
+                        >
+                          {pvpLockSec > 0 ? `PvP (${pvpLockSec}s)` : `TP to ${alert.victimName}`}
+                        </button>
+                        <button
+                          onClick={() => onDismissAttackAlert(alert.id)}
+                          className="cursor-pointer rounded bg-white/10 hover:bg-white/20 py-1 px-2 text-[9px] font-semibold text-slate-200"
+                        >
+                          X
+                        </button>
+                      </div>
+                    </div>
+                  ))}
             </div>
           )}
 
@@ -1568,74 +1696,96 @@ export const GameHud: React.FC<GameHudProps> = ({
                   : hud.vehiclesEnabled
                   ? 'WASD Move · Ctrl Sprint · Space Jump · RMB Aim · - 1st/3rd · E Enter · K Bike · U Boat'
                   : 'WASD Move · Ctrl Sprint · Space Jump · RMB Aim · - 1st/3rd')}
-              {hud.mode === 'car' && 'WASD Drive · Space Hop · Click Look · - 1st/3rd · E Exit · C Repair/Respawn · K Bike · U Boat'}
-              {hud.mode === 'bike' && 'WASD Ride · A/D Lean · Space Hop · - 1st/3rd · E Exit · K Respawn · C Car · U Boat'}
-              {hud.mode === 'boat' && 'WASD Pilot Ocean Speedcraft · A/D Carve · - 1st/3rd · E Exit · U Respawn · C/K Land'}
+              {hud.mode === 'car' && 'WASD Drive · LMB/F Fire · RMB Aim · 1-9 Weapons · Space Hop · - 1st/3rd · E Exit'}
+              {hud.mode === 'bike' && 'WASD Ride · A/D Lean · LMB/F Fire · RMB Aim · 1-9 Weapons · Space Hop · E Exit'}
+              {hud.mode === 'boat' && 'WASD Pilot · A/D Carve · LMB/F Fire · RMB Aim · 1-9 Weapons · - 1st/3rd · E Exit'}
               {hud.mode === 'aircraft' &&
                 (hud.aircraftIsHelicopter
                   ? hud.aircraftGrounded
-                    ? 'VTOL GUNSHIP · Hold Space to Lift Off! · Armed with Miniguns, Rockets & Hellfires'
-                    : 'HELI GUNSHIP · W/S Speed · A/D Turn · Space/Z Alt · LMB/L/V/M Fire · B/G/N Bombs · E Bail Out'
+                    ? 'VTOL GUNSHIP · Hold Space to Lift Off! · Armed with Miniguns, Rockets, Hellfires & Personal Weapons'
+                    : 'HELI · W/S Speed · A/D Turn · LMB Cannon (1) / Weapon (2-9) · RMB Aim · F Weapon · L/V/M/B/G/N · E Bail Out'
                   : hud.aircraftGrounded
                   ? hud.speedMph >= hud.aircraftTakeoffMph
                     ? 'READY TO ROTATE · Press Space or ↑ to Lift Off! · A/D Steer · S Brake'
                     : `RUN-UP (${hud.speedMph}/${hud.aircraftTakeoffMph} MPH) · Hold W down the runway to take off`
-                  : 'W/S Speed · A/D Yaw · ↑↓ Pitch · ←→ Roll · LMB/L/V Fire · B/G/N Bombs · M Missile · E Bail Out')}
+                  : 'W/S Speed · ↑↓ Pitch · ←→ Roll · LMB Cannon (1) / Weapon (2-9) · RMB Aim · F Weapon · L/V/M/B/G/N · E Bail Out')}
             </div>
           </div>
 
           {/* Bottom-Center: Weapons 1–9 + Shift-cycled Utility Slot (OR Aircraft Weapons!) */}
           <div className="pointer-events-auto flex flex-col sm:flex-row items-center gap-2 mx-auto">
             {hud.mode === 'aircraft' ? (
-              <div className="flex items-center gap-1 rounded-xl bg-[#0c121b]/88 border border-white/15 p-1 max-w-[94vw] overflow-x-auto hud-scroll">
-                <button
-                  onClick={() => onAircraftAction('cannon')}
-                  className="cursor-pointer rounded-lg bg-amber-500/20 border border-amber-400/50 hover:bg-amber-500/35 px-2.5 py-2 text-[11px] font-bold text-amber-300 whitespace-nowrap shrink-0"
-                >
-                  {hud.aircraftIsHelicopter ? 'LMB Minigun' : 'LMB Cannon'}
-                </button>
-                <button
-                  onClick={() => onAircraftAction('laser')}
-                  className="cursor-pointer rounded-lg bg-cyan-500/20 border border-cyan-400/50 hover:bg-cyan-500/35 px-2.5 py-2 text-[11px] font-bold text-cyan-300 whitespace-nowrap shrink-0"
-                >
-                  L Laser {hud.laserCooldown > 0 ? `${hud.laserCooldown.toFixed(1)}s` : ''}
-                </button>
-                <button
-                  onClick={() => onAircraftAction('rocket')}
-                  className="cursor-pointer rounded-lg bg-orange-500/20 border border-orange-400/50 hover:bg-orange-500/35 px-2.5 py-2 text-[11px] font-bold text-orange-300 whitespace-nowrap shrink-0"
-                >
-                  {hud.aircraftIsHelicopter ? 'V 8× Hydra' : 'V Rockets'} {hud.rocketCooldown > 0 ? `${hud.rocketCooldown.toFixed(1)}s` : ''}
-                </button>
-                <button
-                  onClick={() => onAircraftAction('bomb')}
-                  className="cursor-pointer rounded-lg bg-rose-500/20 border border-rose-400/50 hover:bg-rose-500/35 px-2.5 py-2 text-[11px] font-bold text-rose-300 whitespace-nowrap shrink-0"
-                >
-                  B Bomb {hud.bombCooldown > 0 ? `${hud.bombCooldown.toFixed(1)}s` : ''}
-                </button>
-                <button
-                  onClick={() => onAircraftAction('cluster')}
-                  className="cursor-pointer rounded-lg bg-lime-500/20 border border-lime-400/50 hover:bg-lime-500/35 px-2.5 py-2 text-[11px] font-bold text-lime-300 whitespace-nowrap shrink-0"
-                >
-                  G Cluster {hud.clusterCooldown > 0 ? `${hud.clusterCooldown.toFixed(1)}s` : ''}
-                </button>
-                <button
-                  onClick={() => onAircraftAction('napalm')}
-                  className="cursor-pointer rounded-lg bg-red-500/25 border border-red-400/60 hover:bg-red-500/40 px-2.5 py-2 text-[11px] font-bold text-red-200 whitespace-nowrap shrink-0"
-                >
-                  N Napalm {hud.napalmCooldown > 0 ? `${hud.napalmCooldown.toFixed(1)}s` : ''}
-                </button>
-                <button
-                  onClick={() => onAircraftAction('missile')}
-                  className="cursor-pointer rounded-lg bg-sky-500/20 border border-sky-400/50 hover:bg-sky-500/35 px-2.5 py-2 text-[11px] font-bold text-sky-300 whitespace-nowrap shrink-0"
-                >
-                  {hud.aircraftIsHelicopter ? 'M 2× Hellfire' : 'M Missile'} {hud.missileCooldown > 0 ? `${hud.missileCooldown.toFixed(1)}s` : ''}
-                </button>
-                <button
-                  onClick={onToggleVehicle}
-                  className="cursor-pointer rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-2 text-[11px] font-semibold text-white whitespace-nowrap shrink-0"
-                >
-                  E Bail Out
-                </button>
+              <div className="flex flex-col items-center gap-1.5">
+                <div className="flex items-center gap-1 rounded-xl bg-[#0c121b]/88 border border-white/15 p-1 max-w-[94vw] overflow-x-auto hud-scroll">
+                  {WEAPONS.map((w) => {
+                    const active = w.slot === hud.activeWeaponSlot;
+                    return (
+                      <button
+                        key={w.id}
+                        onClick={() => onEquipWeapon(w.slot)}
+                        className={`cursor-pointer flex items-center gap-1 rounded-md px-2 py-1 text-[10px] transition-colors shrink-0 ${
+                          active
+                            ? 'bg-amber-500 text-slate-950 font-bold'
+                            : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                        title={w.slot === 1 ? 'Plane Cannon / Minigun' : w.name}
+                      >
+                        <span className="font-mono opacity-80">{w.slot}</span>
+                        <span className="whitespace-nowrap">{w.slot === 1 ? 'Jet Gun' : w.shortName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-1 rounded-xl bg-[#0c121b]/88 border border-white/15 p-1 max-w-[94vw] overflow-x-auto hud-scroll">
+                  <button
+                    onClick={() => onAircraftAction('cannon')}
+                    className="cursor-pointer rounded-lg bg-amber-500/20 border border-amber-400/50 hover:bg-amber-500/35 px-2.5 py-2 text-[11px] font-bold text-amber-300 whitespace-nowrap shrink-0"
+                  >
+                    {hud.aircraftIsHelicopter ? 'LMB Minigun' : 'LMB Cannon'}
+                  </button>
+                  <button
+                    onClick={() => onAircraftAction('laser')}
+                    className="cursor-pointer rounded-lg bg-cyan-500/20 border border-cyan-400/50 hover:bg-cyan-500/35 px-2.5 py-2 text-[11px] font-bold text-cyan-300 whitespace-nowrap shrink-0"
+                  >
+                    L Laser {hud.laserCooldown > 0 ? `${hud.laserCooldown.toFixed(1)}s` : ''}
+                  </button>
+                  <button
+                    onClick={() => onAircraftAction('rocket')}
+                    className="cursor-pointer rounded-lg bg-orange-500/20 border border-orange-400/50 hover:bg-orange-500/35 px-2.5 py-2 text-[11px] font-bold text-orange-300 whitespace-nowrap shrink-0"
+                  >
+                    {hud.aircraftIsHelicopter ? 'V 8× Hydra' : 'V Rockets'} {hud.rocketCooldown > 0 ? `${hud.rocketCooldown.toFixed(1)}s` : ''}
+                  </button>
+                  <button
+                    onClick={() => onAircraftAction('bomb')}
+                    className="cursor-pointer rounded-lg bg-rose-500/20 border border-rose-400/50 hover:bg-rose-500/35 px-2.5 py-2 text-[11px] font-bold text-rose-300 whitespace-nowrap shrink-0"
+                  >
+                    B Bomb {hud.bombCooldown > 0 ? `${hud.bombCooldown.toFixed(1)}s` : ''}
+                  </button>
+                  <button
+                    onClick={() => onAircraftAction('cluster')}
+                    className="cursor-pointer rounded-lg bg-lime-500/20 border border-lime-400/50 hover:bg-lime-500/35 px-2.5 py-2 text-[11px] font-bold text-lime-300 whitespace-nowrap shrink-0"
+                  >
+                    G Cluster {hud.clusterCooldown > 0 ? `${hud.clusterCooldown.toFixed(1)}s` : ''}
+                  </button>
+                  <button
+                    onClick={() => onAircraftAction('napalm')}
+                    className="cursor-pointer rounded-lg bg-red-500/25 border border-red-400/60 hover:bg-red-500/40 px-2.5 py-2 text-[11px] font-bold text-red-200 whitespace-nowrap shrink-0"
+                  >
+                    N Napalm {hud.napalmCooldown > 0 ? `${hud.napalmCooldown.toFixed(1)}s` : ''}
+                  </button>
+                  <button
+                    onClick={() => onAircraftAction('missile')}
+                    className="cursor-pointer rounded-lg bg-sky-500/20 border border-sky-400/50 hover:bg-sky-500/35 px-2.5 py-2 text-[11px] font-bold text-sky-300 whitespace-nowrap shrink-0"
+                  >
+                    {hud.aircraftIsHelicopter ? 'M 2× Hellfire' : 'M Missile'} {hud.missileCooldown > 0 ? `${hud.missileCooldown.toFixed(1)}s` : ''}
+                  </button>
+                  <button
+                    onClick={onToggleVehicle}
+                    className="cursor-pointer rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-2 text-[11px] font-semibold text-white whitespace-nowrap shrink-0"
+                  >
+                    E Bail Out
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="flex items-center gap-1 rounded-xl bg-[#0c121b]/88 border border-white/15 p-1 max-w-[94vw] overflow-x-auto hud-scroll">

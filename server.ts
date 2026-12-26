@@ -6,7 +6,7 @@ import express, { Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 
 type PlayMode = 'foot' | 'car' | 'bike' | 'boat' | 'aircraft';
-type MultiplayerMode = 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt';
+type MultiplayerMode = 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt' | 'infection';
 type PropDisguiseKind = 'crate' | 'barrel' | 'rock' | 'tree' | 'cone' | 'car_prop';
 
 const VALID_MODES = new Set<MultiplayerMode>([
@@ -15,6 +15,7 @@ const VALID_MODES = new Set<MultiplayerMode>([
   'last_man_standing',
   'sniper_wars',
   'prop_hunt',
+  'infection',
 ]);
 const VALID_PROPS = new Set<PropDisguiseKind>(['crate', 'barrel', 'rock', 'tree', 'cone', 'car_prop']);
 const PROP_LIST: PropDisguiseKind[] = ['crate', 'barrel', 'rock', 'tree', 'cone', 'car_prop'];
@@ -44,6 +45,7 @@ const LOBBY_SPAWNS: Record<MultiplayerMode, { x: number; y: number; z: number }>
   last_man_standing: { x: -15500, y: 320, z: 15508 },
   sniper_wars: { x: 15500, y: 320, z: -15492 },
   prop_hunt: { x: -15500, y: 320, z: -15492 },
+  infection: { x: 0, y: 320, z: 16508 },
   foa: { x: 0, y: 320, z: -16492 },
 };
 
@@ -84,7 +86,7 @@ interface RoomPlayer {
   hp: number;
   alive: boolean;
   mode: PlayMode;
-  role: 'fighter' | 'hunter' | 'prop';
+  role: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected';
   propKind: PropDisguiseKind;
   kills: number;
   deaths: number;
@@ -101,6 +103,9 @@ interface RoomPlayer {
   ridingWithId: string | null;
   lastHitAt: number;
   lastRamAt: number;
+  pvpLockUntil: number;
+  stunUntil: number;
+  lastAttackAlertAt: number;
   respawnTimer: number;
   stormTickAccum: number;
 }
@@ -230,7 +235,7 @@ function getOrCreateRoom(mode: MultiplayerMode, roomId: string): RoomState {
       roomId,
       // FFA drops straight into active map servers; all other games wait in a shared lobby first.
       status: mode === 'foa' ? 'active' : 'lobby',
-      roundTimer: mode === 'prop_hunt' ? 150 : mode === 'battle_royale' ? 240 : 180,
+      roundTimer: mode === 'infection' ? 300 : mode === 'prop_hunt' ? 150 : mode === 'battle_royale' ? 240 : 180,
       winner: null,
       restartTimer: 0,
       stormX: 0,
@@ -297,16 +302,54 @@ function triggerWantedTeamWipe(room: RoomState, victim: RoomPlayer, cause: strin
   }
 }
 
+const PVP_LOCK_MS = 30_000;
+const ATTACK_ALERT_THROTTLE_MS = 3_500;
+
+function markPlayerAttacked(room: RoomState, victim: RoomPlayer, attackerName: string) {
+  const now = Date.now();
+  victim.pvpLockUntil = now + PVP_LOCK_MS;
+  sendJson(victim.ws, {
+    type: 'pvp_lock',
+    remainingSec: Math.ceil(PVP_LOCK_MS / 1000),
+  });
+  if (!victim.teamId) return;
+  if (now - victim.lastAttackAlertAt < ATTACK_ALERT_THROTTLE_MS) return;
+  victim.lastAttackAlertAt = now;
+  const team = room.teams.get(victim.teamId);
+  if (!team) return;
+  for (const memberId of team.memberIds) {
+    if (memberId === victim.id) continue;
+    const mate = room.players.get(memberId);
+    if (!mate) continue;
+    sendJson(mate.ws, {
+      type: 'teammate_attacked',
+      victimId: victim.id,
+      victimName: victim.username,
+      attackerName,
+      at: now,
+    });
+  }
+}
+
+function isOceanCause(cause: string): boolean {
+  return /ocean|drown|sank/i.test(cause);
+}
+
+const INFECTED_STUN_MS = 10_000;
+
 function startRound(room: RoomState) {
   room.status = 'active';
   room.winner = null;
   room.restartTimer = 0;
-  room.roundTimer = room.mode === 'prop_hunt' ? 150 : room.mode === 'battle_royale' ? 240 : 180;
+  room.roundTimer = room.mode === 'infection' ? 300 : room.mode === 'prop_hunt' ? 150 : room.mode === 'battle_royale' ? 240 : 180;
   room.stormX = (Math.random() - 0.5) * 800;
   room.stormZ = (Math.random() - 0.5) * 800;
   room.stormRadius = 9000;
 
   const list = Array.from(room.players.values());
+  const initialInfectedIdx = room.mode === 'infection' && list.length > 0
+    ? Math.floor(Math.random() * list.length)
+    : -1;
   // Shuffle spread-out spawn points across the 9 islands so nobody spawns right on top of someone else
   const shuffledSpawns = MATCH_SPAWNS.slice();
   for (let i = shuffledSpawns.length - 1; i > 0; i--) {
@@ -317,6 +360,7 @@ function startRound(room: RoomState) {
   list.forEach((p, idx) => {
     p.alive = true;
     p.hp = 100;
+    p.stunUntil = 0;
     p.respawnTimer = 0;
     p.stormTickAccum = 0;
     p.vehicleKind = null;
@@ -337,6 +381,8 @@ function startRound(room: RoomState) {
       if (p.role === 'prop') {
         p.propKind = PROP_LIST[Math.floor(Math.random() * PROP_LIST.length)];
       }
+    } else if (room.mode === 'infection') {
+      p.role = idx === initialInfectedIdx ? 'infected' : 'survivor';
     } else {
       p.role = 'fighter';
     }
@@ -388,6 +434,8 @@ function broadcastRoom(room: RoomState) {
       vehicleRoll: p.vehicleRoll,
       vehicleSpeedMph: p.vehicleSpeedMph,
       ridingWithId: p.ridingWithId,
+      pvpLockSec: Math.max(0, Math.ceil((p.pvpLockUntil - Date.now()) / 1000)),
+      stunSec: Math.max(0, Math.ceil((p.stunUntil - Date.now()) / 1000)),
     };
   });
 
@@ -402,8 +450,16 @@ function broadcastRoom(room: RoomState) {
         id: m.id,
         username: m.username,
         wantedStars: m.wantedStars,
+        alive: m.alive,
       })),
   }));
+
+  const infectedCount = room.mode === 'infection'
+    ? players.filter((p) => p.role === 'infected' && p.alive).length
+    : 0;
+  const survivorCount = room.mode === 'infection'
+    ? players.filter((p) => p.role === 'survivor' && p.alive).length
+    : 0;
 
   const msg = JSON.stringify({
     type: 'state',
@@ -415,6 +471,8 @@ function broadcastRoom(room: RoomState) {
     stormX: Math.round(room.stormX),
     stormZ: Math.round(room.stormZ),
     stormRadius: Math.round(room.stormRadius),
+    infectedCount,
+    survivorCount,
     players,
     teams,
   });
@@ -479,6 +537,22 @@ function checkWinConditions(room: RoomState) {
       room.winner = 'Props (Survived)';
       room.restartTimer = 6;
     }
+  } else if (room.mode === 'infection') {
+    const survivorsAlive = list.filter((p) => p.role === 'survivor' && p.alive);
+    const infectedAlive = list.filter((p) => p.role === 'infected' && p.alive);
+    if (survivorsAlive.length === 0) {
+      room.status = 'ended';
+      room.winner = 'Infected';
+      room.restartTimer = 6;
+    } else if (infectedAlive.length === 0) {
+      room.status = 'ended';
+      room.winner = 'Survivors (All Infected Drowned)';
+      room.restartTimer = 6;
+    } else if (room.roundTimer <= 0) {
+      room.status = 'ended';
+      room.winner = 'Survivors (Survived 5:00!)';
+      room.restartTimer = 6;
+    }
   }
 }
 
@@ -499,7 +573,7 @@ setInterval(() => {
     }
 
     if (room.status === 'active') {
-      if (room.mode === 'prop_hunt') {
+      if (room.mode === 'prop_hunt' || room.mode === 'infection') {
         room.roundTimer = Math.max(0, room.roundTimer - dt);
         checkWinConditions(room);
       } else if (room.mode === 'battle_royale') {
@@ -695,7 +769,9 @@ async function main() {
             ? room.players.size % 2 === 0
               ? 'prop'
               : 'hunter'
-            : 'fighter';
+            : mode === 'infection'
+              ? 'survivor'
+              : 'fighter';
 
         const isLobbySpawn = room.status === 'lobby';
         const lobbyOrigin = LOBBY_SPAWNS[mode];
@@ -732,6 +808,9 @@ async function main() {
           ridingWithId: null,
           lastHitAt: 0,
           lastRamAt: 0,
+          pvpLockUntil: 0,
+          stunUntil: 0,
+          lastAttackAlertAt: 0,
           respawnTimer: 0,
           stormTickAccum: 0,
         };
@@ -815,7 +894,10 @@ async function main() {
           }
         }
 
-        const allowVehicles = room.mode === 'foa' || room.mode === 'last_man_standing';
+        const allowVehicles =
+          room.mode === 'foa' ||
+          room.mode === 'last_man_standing' ||
+          (room.mode === 'infection' && player.role === 'survivor');
         const vKind = allowVehicles ? msg.vehicleKind : null;
         if (vKind === 'car' || vKind === 'bike' || vKind === 'boat' || vKind === 'aircraft') {
           player.vehicleKind = vKind;
@@ -946,8 +1028,64 @@ async function main() {
         return;
       }
 
+      if (type === 'team_tp') {
+        if (room.mode !== 'foa' || room.status !== 'active') return;
+        if (!player.alive) {
+          sendJson(ws, { type: 'notice', text: 'Cannot teleport while dead.' });
+          return;
+        }
+        if (!player.teamId) {
+          sendJson(ws, { type: 'notice', text: 'You must be on a team to teleport to teammates.' });
+          return;
+        }
+        const now = Date.now();
+        if (now < player.pvpLockUntil) {
+          const leftSec = Math.ceil((player.pvpLockUntil - now) / 1000);
+          sendJson(ws, {
+            type: 'notice',
+            text: `In PvP combat! Wait ${leftSec}s before teleporting.`,
+          });
+          return;
+        }
+        const targetId = String(msg.targetId || '');
+        const target = room.players.get(targetId);
+        if (!target || target.id === player.id || target.teamId !== player.teamId) {
+          sendJson(ws, { type: 'notice', text: 'Teammate not found.' });
+          return;
+        }
+        if (!target.alive) {
+          sendJson(ws, { type: 'notice', text: `${target.username} is currently down.` });
+          return;
+        }
+        sendJson(ws, {
+          type: 'team_tp_execute',
+          targetId: target.id,
+          targetName: target.username,
+          x: target.x,
+          y: target.y,
+          z: target.z,
+        });
+        sendJson(target.ws, {
+          type: 'notice',
+          text: `${player.username} teleported to you!`,
+        });
+        return;
+      }
+
       if (type === 'died') {
         if (!player.alive) return;
+        const cause = typeof msg.cause === 'string' ? msg.cause.slice(0, 64) : 'Eliminated';
+        if (room.mode === 'infection' && player.role === 'infected' && !isOceanCause(cause)) {
+          // Infected are invincible to everything except the ocean — stun for 10s instead of dying
+          const now = Date.now();
+          player.hp = 100;
+          if (now >= player.stunUntil) {
+            player.stunUntil = now + INFECTED_STUN_MS;
+            sendJson(player.ws, { type: 'stunned', durationSec: 10, by: cause });
+          }
+          broadcastRoom(room);
+          return;
+        }
         player.alive = false;
         player.hp = 0;
         player.deaths++;
@@ -955,7 +1093,6 @@ async function main() {
         if (room.mode === 'foa') {
           player.respawnTimer = 3.0;
         }
-        const cause = typeof msg.cause === 'string' ? msg.cause.slice(0, 64) : 'Eliminated';
         if (room.mode === 'foa' && player.teamId && player.wantedStars > 0) {
           triggerWantedTeamWipe(room, player, cause);
         }
@@ -971,6 +1108,10 @@ async function main() {
         if (!target || target.id === player.id || !target.alive) return;
         // Friendly fire immunity: cannot hurt teammates!
         if (player.teamId && player.teamId === target.teamId) return;
+        // Infection rules: same-team immunity & infected cannot drive vehicles
+        if (room.mode === 'infection') {
+          if (player.role === target.role || player.role === 'infected') return;
+        }
         const now = Date.now();
         if (now - target.lastRamAt < 220) return;
         target.lastRamAt = now;
@@ -981,7 +1122,23 @@ async function main() {
         const kind = msg.kind === 'runover' ? 'runover' : 'vehicle';
         const cause = kind === 'runover' ? `Run over by ${player.username}` : `Rammed by ${player.username}`;
 
+        if (room.mode === 'infection' && target.role === 'infected') {
+          target.hp = Math.max(0, target.hp - dmg);
+          if (target.hp <= 0) {
+            target.hp = 100;
+            if (now >= target.stunUntil) {
+              target.stunUntil = now + INFECTED_STUN_MS;
+              sendJson(target.ws, { type: 'stunned', durationSec: 10, by: player.username });
+              sendJson(player.ws, { type: 'notice', text: `STUNNED ${target.username} for 10s!` });
+            }
+          }
+          sendJson(target.ws, { type: 'rammed', damage: 0, impulseX: ix, impulseZ: iz, cause });
+          broadcastRoom(room);
+          return;
+        }
+
         target.hp = Math.max(0, target.hp - dmg);
+        markPlayerAttacked(room, target, player.username);
         sendJson(target.ws, {
           type: 'rammed',
           damage: dmg,
@@ -1008,25 +1165,77 @@ async function main() {
 
       if (type === 'hit') {
         if (room.status !== 'active' || !player.alive) return;
+        const now = Date.now();
+        if (room.mode === 'infection' && player.role === 'infected' && now < player.stunUntil) {
+          return;
+        }
         const targetId = String(msg.targetId || '');
         const target = room.players.get(targetId);
         if (!target || target.id === player.id || !target.alive) return;
         // Friendly fire immunity: cannot hurt teammates!
         if (player.teamId && player.teamId === target.teamId) return;
-        const now = Date.now();
         if (now - target.lastHitAt < 90) return;
 
         // Prop Hunt: only hunters damage props
         if (room.mode === 'prop_hunt' && !(player.role === 'hunter' && target.role === 'prop')) {
           return;
         }
+        // Infection: no friendly fire between survivors or between infected
+        if (room.mode === 'infection' && player.role === target.role) {
+          return;
+        }
 
         const rawDmg = typeof msg.damage === 'number' && Number.isFinite(msg.damage) ? msg.damage : 15;
         const dmg = Math.max(5, Math.min(room.mode === 'sniper_wars' ? 100 : 60, Math.round(rawDmg)));
         target.lastHitAt = now;
-        target.hp = Math.max(0, target.hp - dmg);
         const weapon = typeof msg.weapon === 'string' ? msg.weapon.slice(0, 32) : 'Weapon';
         const cause = `${player.username} (${weapon})`;
+
+        if (room.mode === 'infection' && target.role === 'infected') {
+          // Infected are invincible to weapons — a normally fatal hit stuns them for 10 seconds!
+          target.hp = Math.max(0, target.hp - dmg);
+          if (target.hp <= 0) {
+            target.hp = 100;
+            if (now >= target.stunUntil) {
+              target.stunUntil = now + INFECTED_STUN_MS;
+              sendJson(target.ws, { type: 'stunned', durationSec: 10, by: player.username });
+              sendJson(player.ws, { type: 'notice', text: `STUNNED ${target.username} for 10s!` });
+            }
+          } else {
+            sendJson(target.ws, { type: 'damaged', amount: dmg, cause, hp: target.hp, fromInfected: false });
+          }
+          broadcastRoom(room);
+          return;
+        }
+
+        if (room.mode === 'infection' && player.role === 'infected' && target.role === 'survivor') {
+          target.hp = Math.max(0, target.hp - dmg);
+          if (target.hp <= 0) {
+            // Convert killed survivor into an infected!
+            player.kills++;
+            target.deaths++;
+            target.role = 'infected';
+            target.alive = true;
+            target.hp = 100;
+            target.stunUntil = 0;
+            target.vehicleKind = null;
+            target.vehicleIndex = -1;
+            target.ridingWithId = null;
+            target.mode = 'foot';
+            sendJson(target.ws, { type: 'infected', by: player.username, cause });
+            for (const other of room.players.values()) {
+              sendJson(other.ws, { type: 'notice', text: `☠ ${target.username} was INFECTED by ${player.username}!` });
+            }
+            checkWinConditions(room);
+          } else {
+            sendJson(target.ws, { type: 'damaged', amount: dmg, cause, hp: target.hp, fromInfected: true });
+          }
+          broadcastRoom(room);
+          return;
+        }
+
+        target.hp = Math.max(0, target.hp - dmg);
+        markPlayerAttacked(room, target, player.username);
 
         sendJson(target.ws, {
           type: 'damaged',
