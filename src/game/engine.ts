@@ -471,6 +471,7 @@ export class GameEngine {
   private myPropDisguised = false;
   private propHuntPhase: 'hiding' | 'searching' = 'hiding';
   private propMenuOpen = false;
+  private hiddenFpVehicle: THREE.Object3D | null = null;
   private localPropMesh: THREE.Group | null = null;
   private localPropKind: PropDisguiseKind | null = null;
   private stormMesh: THREE.Mesh | null = null;
@@ -1482,7 +1483,19 @@ export class GameEngine {
     this.pushHudSnapshot();
   }
 
+  private setHiddenFpVehicle(obj: THREE.Object3D | null) {
+    if (this.hiddenFpVehicle && this.hiddenFpVehicle !== obj) {
+      this.hiddenFpVehicle.visible = this.vehiclesEnabled;
+      this.hiddenFpVehicle = null;
+    }
+    if (obj) {
+      obj.visible = false;
+      this.hiddenFpVehicle = obj;
+    }
+  }
+
   private applyVehiclesVisibility() {
+    this.hiddenFpVehicle = null;
     const show = this.vehiclesEnabled;
     for (let i = 0; i < this.carRigs.length; i++) {
       this.carRigs[i].root.visible = show;
@@ -7296,6 +7309,10 @@ export class GameEngine {
         this.playerRig.root.visible = false;
         this.playerYaw = Math.atan2(-Math.sin(this.camYaw), -Math.cos(this.camYaw));
 
+        const hideRidingVeh = Boolean(this.ridingWithId && (isAiming || isSniper));
+        const ridingVehMesh = hideRidingVeh && this.ridingWithId ? this.remoteEntries.get(this.ridingWithId)?.vehicleMesh ?? null : null;
+        this.setHiddenFpVehicle(ridingVehMesh);
+
         const eye = _camTarget.set(
           this.playerPos.x + shakeX * 0.14,
           this.playerPos.y + 2.38 + shakeY * 0.14,
@@ -7345,6 +7362,8 @@ export class GameEngine {
         }
       } else if (this.mode === 'car' && this.activeCarIndex >= 0) {
         const st = this.carStates[this.activeCarIndex];
+        const isSniper = this.activeWeaponSlot === 6;
+        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.carRigs[this.activeCarIndex].root : null);
         this.fpWeaponGroup.visible = false;
         if (this.manualLookTimer <= 0) {
           this.camPitch = THREE.MathUtils.damp(this.camPitch, 0.04, 6, dt);
@@ -7362,9 +7381,11 @@ export class GameEngine {
         this.camera.lookAt(_camDesired.copy(eye).add(_fwd));
         this.camSmoothPos.copy(eye);
         this.camSmoothLook.copy(_camDesired);
-        targetFov = 74 + Math.min(1, Math.abs(st.speedMph) / 3000) * 38;
+        targetFov = this.rightMouseDown ? (isSniper ? 18 : 42) : 74 + Math.min(1, Math.abs(st.speedMph) / 3000) * 38;
       } else if (this.mode === 'bike' && this.activeBikeIndex >= 0) {
         const st = this.bikeStates[this.activeBikeIndex];
+        const isSniper = this.activeWeaponSlot === 6;
+        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.bikeRigs[this.activeBikeIndex].root : null);
         this.fpWeaponGroup.visible = false;
         if (this.manualLookTimer <= 0) {
           this.camPitch = THREE.MathUtils.damp(this.camPitch, 0.03, 6, dt);
@@ -7380,9 +7401,11 @@ export class GameEngine {
         this.camera.lookAt(_camDesired.copy(eye).add(_fwd));
         this.camSmoothPos.copy(eye);
         this.camSmoothLook.copy(_camDesired);
-        targetFov = 76 + Math.min(1, Math.abs(st.speedMph) / 2500) * 38;
+        targetFov = this.rightMouseDown ? (isSniper ? 18 : 42) : 76 + Math.min(1, Math.abs(st.speedMph) / 2500) * 38;
       } else if (this.mode === 'boat' && this.activeBoatIndex >= 0) {
         const st = this.boatStates[this.activeBoatIndex];
+        const isSniper = this.activeWeaponSlot === 6;
+        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.boatRigs[this.activeBoatIndex].root : null);
         this.fpWeaponGroup.visible = false;
         if (this.manualLookTimer <= 0) {
           this.camPitch = THREE.MathUtils.damp(this.camPitch, 0.04, 6, dt);
@@ -7398,9 +7421,11 @@ export class GameEngine {
         this.camera.lookAt(_camDesired.copy(eye).add(_fwd));
         this.camSmoothPos.copy(eye);
         this.camSmoothLook.copy(_camDesired);
-        targetFov = 75 + Math.min(1, Math.abs(st.speedMph) / 2000) * 34;
+        targetFov = this.rightMouseDown ? (isSniper ? 18 : 42) : 75 + Math.min(1, Math.abs(st.speedMph) / 2000) * 34;
       } else if (this.activeAircraftIndex >= 0) {
         const st = this.aircraftStates[this.activeAircraftIndex];
+        const isSniper = this.activeWeaponSlot === 6;
+        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.aircraftRigs[this.activeAircraftIndex].root : null);
         this.fpWeaponGroup.visible = false;
         const euler = new THREE.Euler(st.pitch, st.yaw, st.roll, 'YXZ');
         const offset = _v2.set(0, 3.72, 2.55).applyEuler(euler);
@@ -7423,8 +7448,9 @@ export class GameEngine {
         }
         this.camSmoothPos.copy(eye);
         this.camSmoothLook.copy(_camDesired);
-        const isSniper = this.activeWeaponSlot === 6;
         targetFov = this.rightMouseDown ? (isSniper ? 18 : 42) : 74 + (st.speedMph / 1600) * 18;
+      } else {
+        this.setHiddenFpVehicle(null);
       }
 
       if (Math.abs(this.camera.fov - targetFov) > 0.1) {
@@ -7435,9 +7461,11 @@ export class GameEngine {
     }
 
     // 3rd-Person Chase Camera
+    this.setHiddenFpVehicle(null);
     this.fpWeaponGroup.visible = false;
     if (this.mode === 'foot') {
-      this.playerRig.root.visible = true;
+      const hideBody = this.myRole === 'prop' && this.myPropDisguised && this.mpMode === 'prop_hunt';
+      this.playerRig.root.visible = !hideBody && !this.dead && !this.spectating;
     }
 
     let dist = 12;
