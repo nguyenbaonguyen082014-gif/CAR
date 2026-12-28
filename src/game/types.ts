@@ -20,6 +20,7 @@ export type MultiplayerMode =
 export type PropDisguiseKind = 'crate' | 'barrel' | 'rock' | 'tree' | 'cone' | 'car_prop';
 
 export interface AuthUser {
+  id: string;
   username: string;
   token: string;
 }
@@ -66,6 +67,7 @@ export interface RemotePlayerView {
   mode: PlayMode;
   role: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected';
   propKind: PropDisguiseKind;
+  isDisguised?: boolean;
   kills: number;
   deaths: number;
   color: string;
@@ -96,6 +98,8 @@ export interface MultiplayerSnapshot {
   stormRadius: number;
   myRole: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected';
   myPropKind: PropDisguiseKind;
+  myPropDisguised?: boolean;
+  propHuntPhase?: 'hiding' | 'searching';
   infectedCount?: number;
   survivorCount?: number;
   myId: string | null;

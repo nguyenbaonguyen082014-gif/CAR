@@ -21,7 +21,7 @@ interface MultiplayerPanelProps {
   onJoin: (mode: MultiplayerMode, roomId: string, teleportZone?: ZoneId) => void;
   onLeave: () => void;
   onStartMatch: () => void;
-  onSelectProp: (prop: PropDisguiseKind) => void;
+  onSelectProp: (prop: PropDisguiseKind | 'human') => void;
 }
 
 const MODES: Array<{
@@ -35,7 +35,7 @@ const MODES: Array<{
   { id: 'battle_royale', name: 'Battle Royale', desc: 'Shrinking storm circle · 1 life', icon: ShieldAlert, color: 'text-purple-400' },
   { id: 'last_man_standing', name: 'Last Man Standing', desc: 'No storm · last survivor wins', icon: Crown, color: 'text-emerald-400' },
   { id: 'sniper_wars', name: 'Sniper Wars', desc: 'Sniper rifles locked · high damage', icon: Crosshair, color: 'text-sky-400' },
-  { id: 'prop_hunt', name: 'Prop Hunt', desc: 'Props disguise · hunters track them', icon: Eye, color: 'text-rose-400' },
+  { id: 'prop_hunt', name: 'Prop Hunt', desc: '2m hide · 5m search · H for props', icon: Eye, color: 'text-rose-400' },
   { id: 'infection', name: 'Infection', desc: '1 infected vs survivors · survive 5:00 · ocean kills infected', icon: Skull, color: 'text-lime-400' },
 ];
 
@@ -185,23 +185,38 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
           {snapshot.status === 'lobby' && (
             <button
               onClick={onStartMatch}
-              className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 py-2 text-xs font-bold text-slate-950"
+              disabled={snapshot.players.length < 3}
+              className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 py-2 text-xs font-bold text-slate-950"
             >
               <Play className="w-3.5 h-3.5" />
-              Start Match
+              {snapshot.players.length < 3
+                ? `Need 3 Players (${snapshot.players.length}/3)`
+                : `Start Match (${snapshot.players.length})`}
             </button>
           )}
 
           {snapshot.mode === 'prop_hunt' && snapshot.myRole === 'prop' && (
             <div className="rounded-lg border border-purple-500/35 bg-purple-500/10 p-2.5">
-              <div className="text-[11px] font-semibold text-purple-200 mb-1.5">Choose Prop Disguise</div>
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[11px] font-semibold text-purple-200">Choose Prop Disguise (H)</span>
+                <button
+                  onClick={() => onSelectProp('human')}
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                    !snapshot.myPropDisguised
+                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200'
+                      : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  Human
+                </button>
+              </div>
               <div className="grid grid-cols-3 gap-1.5">
                 {PROPS.map((p) => (
                   <button
                     key={p.id}
                     onClick={() => onSelectProp(p.id)}
                     className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] font-medium ${
-                      snapshot.myPropKind === p.id
+                      snapshot.myPropDisguised && snapshot.myPropKind === p.id
                         ? 'border-purple-400 bg-purple-500/35 text-white'
                         : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
                     }`}

@@ -1,7 +1,8 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import express, { Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -22,22 +23,33 @@ const PROP_LIST: PropDisguiseKind[] = ['crate', 'barrel', 'rock', 'tree', 'cone'
 const PLAYER_COLORS = ['#38bdf8', '#f59e0b', '#10b981', '#f43f5e', '#a855f7', '#06b6d4', '#fb923c', '#84cc16'];
 const USERNAME_RE = /^[a-zA-Z0-9_-]{3,20}$/;
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const USERS_FILE = path.resolve(DATA_DIR, 'users.json');
+const SUPABASE_URL = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+const SUPABASE_PUBLISHABLE_KEY = (
+  process.env.SUPABASE_PUBLISHABLE_KEY ||
+  process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  ''
+).trim();
 
-interface StoredUser {
-  username: string;
-  salt: string;
-  hash: string;
-  createdAt: string;
-}
+const supabaseServer: SupabaseClient | null =
+  SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+        },
+      })
+    : null;
 
 interface SessionInfo {
+  userId: string;
   username: string;
-  createdAt: number;
 }
 
 const TEAM_CREATE_COST = 100000;
+const MIN_LOBBY_PLAYERS = 3;
+const PROP_HUNT_HIDE_SEC = 120;
+const PROP_HUNT_SEARCH_SEC = 300;
 
 // Off-map lobby room spawn positions (must match LOBBY_ROOMS in src/game/data.ts)
 const LOBBY_SPAWNS: Record<MultiplayerMode, { x: number; y: number; z: number }> = {
@@ -76,6 +88,7 @@ interface TeamRecord {
 
 interface RoomPlayer {
   id: string;
+  userId: string;
   ws: WebSocket;
   username: string;
   x: number;
@@ -88,6 +101,7 @@ interface RoomPlayer {
   mode: PlayMode;
   role: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected';
   propKind: PropDisguiseKind;
+  isDisguised: boolean;
   kills: number;
   deaths: number;
   color: string;
@@ -121,67 +135,65 @@ interface RoomState {
   stormX: number;
   stormZ: number;
   stormRadius: number;
+  peakPlayers: number;
+  propHuntPhase: 'hiding' | 'searching';
   players: Map<string, RoomPlayer>;
   teams: Map<string, TeamRecord>;
 }
 
-// ---------- Persistent User Store (salted scrypt hashes only) ----------
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-}
-
-function loadUsers(): Record<string, StoredUser> {
-  try {
-    ensureDataDir();
-    if (!fs.existsSync(USERS_FILE)) return {};
-    const raw = fs.readFileSync(USERS_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, StoredUser>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
-
-function saveUsers(users: Record<string, StoredUser>) {
-  ensureDataDir();
-  const tmpFile = path.resolve(DATA_DIR, `users.${crypto.randomBytes(6).toString('hex')}.tmp`);
-  fs.writeFileSync(tmpFile, JSON.stringify(users, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpFile, USERS_FILE);
-}
-
-const usersDb: Record<string, StoredUser> = loadUsers();
-const sessions = new Map<string, SessionInfo>();
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24;
-
-function hashPassword(password: string, saltHex: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(password, saltHex, 64, (err, derived) => {
-      if (err) reject(err);
-      else resolve(derived.toString('hex'));
-    });
+// ---------- Supabase Access Token Verification (no secret keys required) ----------
+function createUserScopedClient(token: string): SupabaseClient | null {
+  if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) return null;
+  return createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    },
   });
 }
 
-function createSession(username: string): string {
-  const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, { username, createdAt: Date.now() });
-  return token;
-}
+async function verifySupabaseAccessToken(token: string | null | undefined): Promise<SessionInfo | null> {
+  if (!supabaseServer || !token || typeof token !== 'string') return null;
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
 
-function getSessionFromToken(token: string | null | undefined): SessionInfo | null {
-  if (!token || typeof token !== 'string') return null;
-  const info = sessions.get(token);
-  if (!info) return null;
-  if (Date.now() - info.createdAt > SESSION_TTL_MS) {
-    sessions.delete(token);
+  try {
+    const { data, error } = await supabaseServer.auth.getUser(trimmed);
+    if (error || !data.user) return null;
+
+    let displayName: string | null = null;
+    const scoped = createUserScopedClient(trimmed);
+    if (scoped) {
+      const { data: profile } = await scoped
+        .from('profiles')
+        .select('username')
+        .eq('id', data.user.id)
+        .maybeSingle();
+      if (profile?.username) {
+        displayName = sanitizeUsername(profile.username);
+      }
+    }
+
+    if (!displayName) {
+      displayName = sanitizeUsername(data.user.user_metadata?.username);
+    }
+    if (!displayName) {
+      return null;
+    }
+
+    return {
+      userId: data.user.id,
+      username: displayName,
+    };
+  } catch {
     return null;
   }
-  return info;
 }
 
 function readBearer(req: Request): string | null {
@@ -235,12 +247,14 @@ function getOrCreateRoom(mode: MultiplayerMode, roomId: string): RoomState {
       roomId,
       // FFA drops straight into active map servers; all other games wait in a shared lobby first.
       status: mode === 'foa' ? 'active' : 'lobby',
-      roundTimer: mode === 'infection' ? 300 : mode === 'prop_hunt' ? 150 : mode === 'battle_royale' ? 240 : 180,
+      roundTimer: mode === 'infection' ? 300 : mode === 'prop_hunt' ? PROP_HUNT_HIDE_SEC : mode === 'battle_royale' ? 240 : 180,
       winner: null,
       restartTimer: 0,
       stormX: 0,
       stormZ: 0,
       stormRadius: 9000,
+      peakPlayers: 0,
+      propHuntPhase: 'hiding',
       players: new Map(),
       teams: new Map(),
     };
@@ -341,13 +355,18 @@ function startRound(room: RoomState) {
   room.status = 'active';
   room.winner = null;
   room.restartTimer = 0;
-  room.roundTimer = room.mode === 'infection' ? 300 : room.mode === 'prop_hunt' ? 150 : room.mode === 'battle_royale' ? 240 : 180;
+  room.roundTimer = room.mode === 'infection' ? 300 : room.mode === 'prop_hunt' ? PROP_HUNT_HIDE_SEC : room.mode === 'battle_royale' ? 240 : 180;
+  room.propHuntPhase = 'hiding';
   room.stormX = (Math.random() - 0.5) * 800;
   room.stormZ = (Math.random() - 0.5) * 800;
   room.stormRadius = 9000;
+  room.peakPlayers = room.players.size;
 
   const list = Array.from(room.players.values());
   const initialInfectedIdx = room.mode === 'infection' && list.length > 0
+    ? Math.floor(Math.random() * list.length)
+    : -1;
+  const seekerIdx = room.mode === 'prop_hunt' && list.length > 0
     ? Math.floor(Math.random() * list.length)
     : -1;
   // Shuffle spread-out spawn points across the 9 islands so nobody spawns right on top of someone else
@@ -360,6 +379,7 @@ function startRound(room: RoomState) {
   list.forEach((p, idx) => {
     p.alive = true;
     p.hp = 100;
+    p.wantedStars = 0;
     p.stunUntil = 0;
     p.respawnTimer = 0;
     p.stormTickAccum = 0;
@@ -367,34 +387,88 @@ function startRound(room: RoomState) {
     p.vehicleIndex = -1;
     p.ridingWithId = null;
     p.mode = 'foot';
+    p.isDisguised = false;
 
     const sp = shuffledSpawns[idx % shuffledSpawns.length];
     const extraRing = Math.floor(idx / shuffledSpawns.length);
     const ox = extraRing > 0 ? Math.cos(idx * 2.1) * (45 + extraRing * 30) : (Math.random() - 0.5) * 14;
     const oz = extraRing > 0 ? Math.sin(idx * 2.1) * (45 + extraRing * 30) : (Math.random() - 0.5) * 14;
-    p.x = sp.x + ox;
-    p.y = 0;
-    p.z = sp.z + oz;
+    let spawnX = sp.x + ox;
+    let spawnY = 0;
+    let spawnZ = sp.z + oz;
 
     if (room.mode === 'prop_hunt') {
-      p.role = idx % 2 === 0 ? 'prop' : 'hunter';
-      if (p.role === 'prop') {
-        p.propKind = PROP_LIST[Math.floor(Math.random() * PROP_LIST.length)];
+      p.role = idx === seekerIdx ? 'hunter' : 'prop';
+      p.isDisguised = false;
+      if (p.role === 'hunter') {
+        const lobbyOrigin = LOBBY_SPAWNS.prop_hunt;
+        spawnX = lobbyOrigin.x + (Math.random() - 0.5) * 8;
+        spawnY = lobbyOrigin.y;
+        spawnZ = lobbyOrigin.z + (Math.random() - 0.5) * 8;
       }
     } else if (room.mode === 'infection') {
       p.role = idx === initialInfectedIdx ? 'infected' : 'survivor';
     } else {
       p.role = 'fighter';
     }
+    p.x = spawnX;
+    p.y = spawnY;
+    p.z = spawnZ;
     sendJson(p.ws, {
       type: 'match_started',
       mode: room.mode,
       roomId: room.roomId,
       role: p.role,
       propKind: p.propKind,
+      isDisguised: p.isDisguised,
+      propHuntPhase: room.propHuntPhase,
       spawnZone: sp.zone,
       spawnX: p.x,
       spawnZ: p.z,
+      inHoldingLobby: room.mode === 'prop_hunt' && p.role === 'hunter',
+    });
+  });
+}
+
+function returnRoomToLobby(room: RoomState) {
+  room.status = 'lobby';
+  room.winner = null;
+  room.restartTimer = 0;
+  room.propHuntPhase = 'hiding';
+  room.peakPlayers = room.players.size;
+  const lobbyOrigin = LOBBY_SPAWNS[room.mode];
+  const list = Array.from(room.players.values());
+  list.forEach((p, idx) => {
+    p.alive = true;
+    p.hp = 100;
+    p.wantedStars = 0;
+    p.stunUntil = 0;
+    p.respawnTimer = 0;
+    p.stormTickAccum = 0;
+    p.vehicleKind = null;
+    p.vehicleIndex = -1;
+    p.ridingWithId = null;
+    p.mode = 'foot';
+    p.isDisguised = false;
+    p.x = lobbyOrigin.x + (Math.random() - 0.5) * 10;
+    p.y = lobbyOrigin.y;
+    p.z = lobbyOrigin.z + (Math.random() - 0.5) * 10;
+    p.role =
+      room.mode === 'prop_hunt'
+        ? idx === 0
+          ? 'hunter'
+          : 'prop'
+        : room.mode === 'infection'
+          ? 'survivor'
+          : 'fighter';
+    sendJson(p.ws, {
+      type: 'lobby_return',
+      mode: room.mode,
+      roomId: room.roomId,
+      role: p.role,
+      propKind: p.propKind,
+      isDisguised: false,
+      propHuntPhase: room.propHuntPhase,
     });
   });
 }
@@ -421,6 +495,7 @@ function broadcastRoom(room: RoomState) {
       mode: p.mode,
       role: p.role,
       propKind: p.propKind,
+      isDisguised: p.isDisguised,
       kills: p.kills,
       deaths: p.deaths,
       color: p.color,
@@ -471,6 +546,7 @@ function broadcastRoom(room: RoomState) {
     stormX: Math.round(room.stormX),
     stormZ: Math.round(room.stormZ),
     stormRadius: Math.round(room.stormRadius),
+    propHuntPhase: room.propHuntPhase,
     infectedCount,
     survivorCount,
     players,
@@ -502,6 +578,7 @@ function leaveCurrentRoom(ws: WebSocket) {
     if (room.players.size === 0) {
       rooms.delete(info.roomKey);
     } else {
+      checkWinConditions(room);
       broadcastRoom(room);
     }
   }
@@ -509,49 +586,51 @@ function leaveCurrentRoom(ws: WebSocket) {
   broadcastCounts();
 }
 
+function finishRound(room: RoomState, winner: string) {
+  room.status = 'ended';
+  room.winner = winner;
+  room.restartTimer = 6;
+  for (const p of room.players.values()) {
+    sendJson(p.ws, { type: 'notice', text: `Match Over! Winner: ${winner}` });
+  }
+}
+
 function checkWinConditions(room: RoomState) {
   if (room.status !== 'active') return;
   const list = Array.from(room.players.values());
-  if (list.length < 2) return;
+  const alive = list.filter((p) => p.alive);
 
-  if (room.mode === 'battle_royale' || room.mode === 'last_man_standing' || room.mode === 'sniper_wars') {
-    const alive = list.filter((p) => p.alive);
-    if (alive.length <= 1) {
-      room.status = 'ended';
-      room.winner = alive.length === 1 ? alive[0].username : 'Draw';
-      room.restartTimer = 6;
+  if (room.mode === 'foa') {
+    if (room.peakPlayers >= 2 && alive.length <= 1) {
+      finishRound(room, alive.length === 1 ? alive[0].username : 'Draw');
     }
-  } else if (room.mode === 'prop_hunt') {
+    return;
+  }
+
+  if (alive.length <= 1) {
+    finishRound(room, alive.length === 1 ? alive[0].username : 'Draw');
+    return;
+  }
+
+  if (room.mode === 'prop_hunt') {
     const propsAlive = list.filter((p) => p.role === 'prop' && p.alive);
     const huntersAlive = list.filter((p) => p.role === 'hunter' && p.alive);
     if (propsAlive.length === 0) {
-      room.status = 'ended';
-      room.winner = 'Hunters';
-      room.restartTimer = 6;
+      finishRound(room, 'Seeker');
     } else if (huntersAlive.length === 0) {
-      room.status = 'ended';
-      room.winner = 'Props';
-      room.restartTimer = 6;
-    } else if (room.roundTimer <= 0) {
-      room.status = 'ended';
-      room.winner = 'Props (Survived)';
-      room.restartTimer = 6;
+      finishRound(room, 'Hiders');
+    } else if (room.propHuntPhase === 'searching' && room.roundTimer <= 0) {
+      finishRound(room, 'Hiders (Survived 5:00!)');
     }
   } else if (room.mode === 'infection') {
     const survivorsAlive = list.filter((p) => p.role === 'survivor' && p.alive);
     const infectedAlive = list.filter((p) => p.role === 'infected' && p.alive);
     if (survivorsAlive.length === 0) {
-      room.status = 'ended';
-      room.winner = 'Infected';
-      room.restartTimer = 6;
+      finishRound(room, 'Infected');
     } else if (infectedAlive.length === 0) {
-      room.status = 'ended';
-      room.winner = 'Survivors (All Infected Drowned)';
-      room.restartTimer = 6;
+      finishRound(room, 'Survivors (All Infected Drowned)');
     } else if (room.roundTimer <= 0) {
-      room.status = 'ended';
-      room.winner = 'Survivors (Survived 5:00!)';
-      room.restartTimer = 6;
+      finishRound(room, 'Survivors (Survived 5:00!)');
     }
   }
 }
@@ -566,14 +645,47 @@ setInterval(() => {
     if (room.status === 'ended') {
       room.restartTimer -= dt;
       if (room.restartTimer <= 0) {
-        startRound(room);
+        if (room.mode !== 'foa' && room.players.size < MIN_LOBBY_PLAYERS) {
+          returnRoomToLobby(room);
+        } else {
+          startRound(room);
+        }
       }
       broadcastRoom(room);
       continue;
     }
 
     if (room.status === 'active') {
-      if (room.mode === 'prop_hunt' || room.mode === 'infection') {
+      if (room.mode === 'prop_hunt') {
+        room.roundTimer = Math.max(0, room.roundTimer - dt);
+        if (room.propHuntPhase === 'hiding' && room.roundTimer <= 0) {
+          room.propHuntPhase = 'searching';
+          room.roundTimer = PROP_HUNT_SEARCH_SEC;
+          for (const p of room.players.values()) {
+            if (p.role === 'hunter' && p.alive) {
+              const sp = MATCH_SPAWNS[Math.floor(Math.random() * MATCH_SPAWNS.length)];
+              p.x = sp.x + (Math.random() - 0.5) * 14;
+              p.y = 0;
+              p.z = sp.z + (Math.random() - 0.5) * 14;
+              sendJson(p.ws, {
+                type: 'prop_hunt_seek_start',
+                spawnZone: sp.zone,
+                spawnX: p.x,
+                spawnZ: p.z,
+              });
+            } else {
+              sendJson(p.ws, {
+                type: 'prop_hunt_seek_start',
+              });
+            }
+            sendJson(p.ws, {
+              type: 'notice',
+              text: 'SEEKER RELEASED! 5:00 to find all hiders!',
+            });
+          }
+        }
+        checkWinConditions(room);
+      } else if (room.mode === 'infection') {
         room.roundTimer = Math.max(0, room.roundTimer - dt);
         checkWinConditions(room);
       } else if (room.mode === 'battle_royale') {
@@ -625,81 +737,21 @@ async function main() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
-  // Auth: Sign Up (brand new username + password)
-  app.post('/api/auth/signup', async (req: Request, res: Response) => {
-    try {
-      const username = sanitizeUsername(req.body?.username);
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      if (!username) {
-        res.status(400).json({ error: 'Username must be 3–20 characters (letters, numbers, _ or -).' });
-        return;
-      }
-      if (password.length < 4 || password.length > 64) {
-        res.status(400).json({ error: 'Password must be 4–64 characters.' });
-        return;
-      }
-      const key = username.toLowerCase();
-      if (Object.prototype.hasOwnProperty.call(usersDb, key)) {
-        res.status(409).json({ error: 'That username is already taken. Try Sign In or pick a new username.' });
-        return;
-      }
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = await hashPassword(password, salt);
-      usersDb[key] = {
-        username,
-        salt,
-        hash,
-        createdAt: new Date().toISOString(),
-      };
-      saveUsers(usersDb);
-      const token = createSession(username);
-      res.status(201).json({ username, token });
-    } catch {
-      res.status(500).json({ error: 'Could not create account.' });
+  // Auth status endpoint verified against Supabase Auth & profiles
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    if (!supabaseServer) {
+      res.status(503).json({ error: 'Supabase authentication is not configured on the server.' });
+      return;
     }
-  });
-
-  // Auth: Sign In (existing username + password)
-  app.post('/api/auth/signin', async (req: Request, res: Response) => {
-    try {
-      const username = sanitizeUsername(req.body?.username);
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      if (!username || !password) {
-        res.status(400).json({ error: 'Enter your username and password.' });
-        return;
-      }
-      const key = username.toLowerCase();
-      const user = Object.prototype.hasOwnProperty.call(usersDb, key) ? usersDb[key] : null;
-      if (!user) {
-        res.status(401).json({ error: 'Invalid username or password.' });
-        return;
-      }
-      const candidateHex = await hashPassword(password, user.salt);
-      const a = Buffer.from(candidateHex, 'hex');
-      const b = Buffer.from(user.hash, 'hex');
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        res.status(401).json({ error: 'Invalid username or password.' });
-        return;
-      }
-      const token = createSession(user.username);
-      res.json({ username: user.username, token });
-    } catch {
-      res.status(500).json({ error: 'Could not sign in.' });
-    }
-  });
-
-  app.get('/api/auth/me', (req: Request, res: Response) => {
-    const info = getSessionFromToken(readBearer(req));
+    const info = await verifySupabaseAccessToken(readBearer(req));
     if (!info) {
       res.status(401).json({ error: 'Not authenticated.' });
       return;
     }
-    res.json({ username: info.username });
+    res.json({ id: info.userId, username: info.username });
   });
 
-  app.post('/api/auth/signout', (req: Request, res: Response) => {
-    const token = readBearer(req);
-    if (token) sessions.delete(token);
+  app.post('/api/auth/signout', (_req: Request, res: Response) => {
     res.json({ ok: true });
   });
 
@@ -708,6 +760,9 @@ async function main() {
 
   wss.on('connection', (ws) => {
     let authedUser: SessionInfo | null = null;
+    let socketClosed = false;
+    // Serialize message handling so async Supabase token verification finishes before subsequent join/sync frames
+    let messageChain: Promise<void> = Promise.resolve();
 
     // Gentle proxy keepalive every 15s so AFK players never get silently dropped by reverse proxies.
     // We intentionally never terminate idle sockets so players can stay AFK as long as they want.
@@ -722,7 +777,9 @@ async function main() {
       }
     }, 15000);
 
-    ws.on('message', (raw) => {
+    const handleMessage = async (raw: unknown) => {
+      if (socketClosed || ws.readyState !== WebSocket.OPEN) return;
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(raw));
@@ -738,20 +795,39 @@ async function main() {
       }
 
       if (type === 'auth') {
-        const info = getSessionFromToken(typeof msg.token === 'string' ? msg.token : null);
+        if (!supabaseServer) {
+          sendJson(ws, {
+            type: 'auth_error',
+            error: 'Server Supabase configuration is missing. Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY.',
+          });
+          return;
+        }
+        const info = await verifySupabaseAccessToken(typeof msg.token === 'string' ? msg.token : null);
+        if (socketClosed || ws.readyState !== WebSocket.OPEN) return;
         if (!info) {
-          sendJson(ws, { type: 'error', error: 'Invalid session token.' });
+          sendJson(ws, { type: 'auth_error', error: 'Invalid or expired session token. Please sign in again.' });
           return;
         }
         authedUser = info;
         authedSockets.add(ws);
-        sendJson(ws, { type: 'authed', username: info.username });
+        sendJson(ws, { type: 'authed', id: info.userId, username: info.username });
         sendJson(ws, { type: 'counts', counts: buildRoomCounts() });
         return;
       }
 
       if (!authedUser) {
         sendJson(ws, { type: 'error', error: 'Authenticate first.' });
+        return;
+      }
+
+      if (type === 'token_refresh') {
+        const info = await verifySupabaseAccessToken(typeof msg.token === 'string' ? msg.token : null);
+        if (socketClosed || ws.readyState !== WebSocket.OPEN) return;
+        if (!info || info.userId !== authedUser.userId) {
+          sendJson(ws, { type: 'auth_error', error: 'Session expired. Please sign in again.' });
+          return;
+        }
+        authedUser = info;
         return;
       }
 
@@ -781,6 +857,7 @@ async function main() {
 
         const player: RoomPlayer = {
           id: playerId,
+          userId: authedUser.userId,
           ws,
           username: authedUser.username,
           x: spawnX,
@@ -793,6 +870,7 @@ async function main() {
           mode: 'foot',
           role,
           propKind: PROP_LIST[Math.floor(Math.random() * PROP_LIST.length)],
+          isDisguised: false,
           kills: 0,
           deaths: 0,
           color,
@@ -815,6 +893,7 @@ async function main() {
           stormTickAccum: 0,
         };
         room.players.set(playerId, player);
+        room.peakPlayers = Math.max(room.peakPlayers, room.players.size);
         wsToPlayer.set(ws, { roomKey: room.key, playerId });
 
         sendJson(ws, {
@@ -845,16 +924,31 @@ async function main() {
       if (!player) return;
 
       if (type === 'start_match') {
+        if (room.status === 'active') return;
+        if (room.mode !== 'foa' && room.players.size < MIN_LOBBY_PLAYERS) {
+          sendJson(ws, {
+            type: 'notice',
+            text: `Need at least ${MIN_LOBBY_PLAYERS} players to start (${room.players.size}/${MIN_LOBBY_PLAYERS}).`,
+          });
+          return;
+        }
         startRound(room);
         broadcastRoom(room);
         return;
       }
 
       if (type === 'prop_change' && room.mode === 'prop_hunt' && player.role === 'prop') {
-        const nextProp = String(msg.propKind || '') as PropDisguiseKind;
-        if (VALID_PROPS.has(nextProp)) {
-          player.propKind = nextProp;
+        const rawProp = String(msg.propKind || '');
+        if (rawProp === 'human' || msg.disguised === false) {
+          player.isDisguised = false;
           broadcastRoom(room);
+        } else {
+          const nextProp = rawProp as PropDisguiseKind;
+          if (VALID_PROPS.has(nextProp)) {
+            player.propKind = nextProp;
+            player.isDisguised = true;
+            broadcastRoom(room);
+          }
         }
         return;
       }
@@ -875,8 +969,12 @@ async function main() {
           player.score = Math.max(0, Math.min(1000000000, Math.floor(msg.score)));
         }
         const prevWanted = player.wantedStars;
-        if (typeof msg.wantedStars === 'number' && Number.isFinite(msg.wantedStars)) {
-          player.wantedStars = Math.max(0, Math.min(5, Math.floor(msg.wantedStars)));
+        if (room.mode === 'foa') {
+          if (typeof msg.wantedStars === 'number' && Number.isFinite(msg.wantedStars)) {
+            player.wantedStars = Math.max(0, Math.min(5, Math.floor(msg.wantedStars)));
+          }
+        } else {
+          player.wantedStars = 0;
         }
         if (room.mode === 'foa' && player.teamId && prevWanted === 0 && player.wantedStars > 0) {
           const team = room.teams.get(player.teamId);
@@ -1088,6 +1186,7 @@ async function main() {
         }
         player.alive = false;
         player.hp = 0;
+        player.score = 0;
         player.deaths++;
         player.ridingWithId = null;
         if (room.mode === 'foa') {
@@ -1108,6 +1207,12 @@ async function main() {
         if (!target || target.id === player.id || !target.alive) return;
         // Friendly fire immunity: cannot hurt teammates!
         if (player.teamId && player.teamId === target.teamId) return;
+        // Prop Hunt rules: only the seeker during searching can damage hiders
+        if (room.mode === 'prop_hunt') {
+          if (room.propHuntPhase !== 'searching' || player.role !== 'hunter' || target.role !== 'prop') {
+            return;
+          }
+        }
         // Infection rules: same-team immunity & infected cannot drive vehicles
         if (room.mode === 'infection') {
           if (player.role === target.role || player.role === 'infected') return;
@@ -1149,6 +1254,7 @@ async function main() {
 
         if (target.hp <= 0) {
           target.alive = false;
+          target.score = 0;
           target.deaths++;
           player.kills++;
           if (room.mode === 'foa') {
@@ -1176,8 +1282,8 @@ async function main() {
         if (player.teamId && player.teamId === target.teamId) return;
         if (now - target.lastHitAt < 90) return;
 
-        // Prop Hunt: only hunters damage props
-        if (room.mode === 'prop_hunt' && !(player.role === 'hunter' && target.role === 'prop')) {
+        // Prop Hunt: only the seeker during searching can damage hiders
+        if (room.mode === 'prop_hunt' && (room.propHuntPhase !== 'searching' || player.role !== 'hunter' || target.role !== 'prop')) {
           return;
         }
         // Infection: no friendly fire between survivors or between infected
@@ -1246,6 +1352,7 @@ async function main() {
 
         if (target.hp <= 0) {
           target.alive = false;
+          target.score = 0;
           target.deaths++;
           player.kills++;
           if (room.mode === 'foa') {
@@ -1258,9 +1365,18 @@ async function main() {
         }
         broadcastRoom(room);
       }
+    };
+
+    ws.on('message', (raw) => {
+      messageChain = messageChain
+        .then(() => handleMessage(raw))
+        .catch(() => {
+          // Swallow unexpected handler errors so the socket queue never stalls
+        });
     });
 
     ws.on('close', () => {
+      socketClosed = true;
       clearInterval(keepaliveTimer);
       authedSockets.delete(ws);
       leaveCurrentRoom(ws);

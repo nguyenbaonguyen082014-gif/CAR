@@ -27,7 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { AIRCRAFT, BOATS, CARS, CHARACTERS, LOBBY_ROOMS, MOTORBIKES, UTILITIES, WEAPONS, ZONES } from '../game/data';
-import { DrawerTab, HudSnapshot, MultiplayerMode, MultiplayerSnapshot, ZoneId } from '../game/types';
+import { DrawerTab, HudSnapshot, MultiplayerMode, MultiplayerSnapshot, PropDisguiseKind, ZoneId } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -62,6 +62,8 @@ interface GameHudProps {
   onTeleportToTeammate: (targetId: string) => void;
   onDismissAttackAlert: (alertId: string) => void;
   onCycleSpectate: () => void;
+  onSelectProp: (prop: PropDisguiseKind | 'human') => void;
+  onPropMenuToggle: (open: boolean) => void;
 }
 
 type StartMenuStep = 'root' | 'sp_map' | 'mp_modes' | 'ffa_map' | 'mp_lobby';
@@ -77,8 +79,17 @@ const MP_MENU_MODES: Array<{
   { id: 'battle_royale', name: 'Battle Royale', desc: 'Shrinking storm circle · lobby match', icon: ShieldAlert, color: 'text-purple-400' },
   { id: 'last_man_standing', name: 'Last Man Standing', desc: '1 life · lobby match', icon: Crown, color: 'text-emerald-400' },
   { id: 'sniper_wars', name: 'Sniper Wars', desc: 'Snipers only · lobby match', icon: Crosshair, color: 'text-sky-400' },
-  { id: 'prop_hunt', name: 'Prop Hunt', desc: 'Disguise vs hunters · lobby match', icon: Eye, color: 'text-rose-400' },
+  { id: 'prop_hunt', name: 'Prop Hunt', desc: '2m hide · 5m search · H for props', icon: Eye, color: 'text-rose-400' },
   { id: 'infection', name: 'Infection', desc: '1 infected vs server · survive 5:00', icon: Skull, color: 'text-lime-400' },
+];
+
+const PROP_CHOICES: Array<{ id: PropDisguiseKind; label: string; desc: string }> = [
+  { id: 'crate', label: 'Crate', desc: 'Wooden cargo box' },
+  { id: 'barrel', label: 'Barrel', desc: 'Red oil drum' },
+  { id: 'rock', label: 'Rock', desc: 'Gray boulder' },
+  { id: 'tree', label: 'Tree', desc: 'Pine tree' },
+  { id: 'cone', label: 'Cone', desc: 'Orange traffic cone' },
+  { id: 'car_prop', label: 'Parked Car', desc: 'Blue compact sedan' },
 ];
 
 function hexToCss(hex: number): string {
@@ -118,9 +129,12 @@ export const GameHud: React.FC<GameHudProps> = ({
   onTeleportToTeammate,
   onDismissAttackAlert,
   onCycleSpectate,
+  onSelectProp,
+  onPropMenuToggle,
 }) => {
   const [drawer, setDrawer] = useState<DrawerTab>('none');
   const [hudHidden, setHudHidden] = useState(false);
+  const [propMenuOpen, setPropMenuOpen] = useState(false);
   const [menuStep, setMenuStep] = useState<StartMenuStep>('root');
   const [creatingTeam, setCreatingTeam] = useState(false);
   const [teamNameDraft, setTeamNameDraft] = useState('');
@@ -149,17 +163,40 @@ export const GameHud: React.FC<GameHudProps> = ({
     }
   }, [hud.vehiclesEnabled, drawer]);
 
+  const isPropHuntHider =
+    multiplayer.inMatch &&
+    multiplayer.mode === 'prop_hunt' &&
+    multiplayer.status === 'active' &&
+    multiplayer.myRole === 'prop' &&
+    !hud.dead;
+
+  useEffect(() => {
+    if (!isPropHuntHider && propMenuOpen) {
+      setPropMenuOpen(false);
+    }
+  }, [isPropHuntHider, propMenuOpen]);
+
+  useEffect(() => {
+    onPropMenuToggle(propMenuOpen);
+  }, [propMenuOpen, onPropMenuToggle]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code === 'KeyH') {
-        setHudHidden((v) => !v);
+        if (isPropHuntHider) {
+          e.preventDefault();
+          setPropMenuOpen((v) => !v);
+        } else {
+          setHudHidden((v) => !v);
+        }
       } else if (e.code === 'Escape') {
         setDrawer('none');
+        setPropMenuOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [isPropHuntHider]);
 
   const currentZone = ZONES.find((z) => z.id === hud.zone) ?? ZONES[0];
   const activeUtil = UTILITIES[hud.activeUtilityIndex];
@@ -424,12 +461,14 @@ export const GameHud: React.FC<GameHudProps> = ({
 
               <button
                 onClick={onStartLobbyMatch}
-                disabled={!multiplayer.inMatch}
-                className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 py-3 text-sm font-bold text-slate-950 transition-colors"
+                disabled={!multiplayer.inMatch || multiplayer.players.length < 3}
+                className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 py-3 text-sm font-bold text-slate-950 transition-colors"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 <Play className="w-4 h-4" />
-                Start Match ({multiplayer.players.length})
+                {multiplayer.players.length < 3
+                  ? `Need 3 Players (${multiplayer.players.length}/3)`
+                  : `Start Match (${multiplayer.players.length})`}
               </button>
             </div>
           )}
@@ -457,6 +496,41 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
           {/* Keep onStart referenced cleanly for fallback compatibility */}
           <button onClick={onStart} className="hidden" aria-hidden="true" tabIndex={-1} />
+        </div>
+      </div>
+    );
+  }
+
+  // Prop Hunt Seeker holding overlay during the 2-minute hiding phase
+  if (
+    hud.inLobby &&
+    multiplayer.inMatch &&
+    multiplayer.mode === 'prop_hunt' &&
+    multiplayer.status === 'active' &&
+    multiplayer.myRole === 'hunter' &&
+    multiplayer.propHuntPhase === 'hiding'
+  ) {
+    const mins = Math.floor(multiplayer.roundTimer / 60);
+    const secs = String(multiplayer.roundTimer % 60).padStart(2, '0');
+    return (
+      <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center p-6">
+        <div className="pointer-events-auto rounded-2xl border border-rose-400/55 bg-[#0c121b]/92 px-8 py-6 text-center shadow-2xl max-w-md">
+          <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-rose-400">
+            <Eye className="w-4 h-4" />
+            Prop Hunt · Seeker Holding
+          </div>
+          <h2
+            className="mt-2 text-2xl font-bold text-white"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            Hiders Are Hiding
+          </h2>
+          <p className="mt-2 text-sm text-slate-300">
+            You will be released onto the map with vehicles, guns, and utilities in:
+          </p>
+          <div className="mt-3 font-mono text-4xl font-black tabular-nums text-amber-300">
+            {mins}:{secs}
+          </div>
         </div>
       </div>
     );
@@ -521,12 +595,14 @@ export const GameHud: React.FC<GameHudProps> = ({
 
             <button
               onClick={onStartLobbyMatch}
-              disabled={!multiplayer.inMatch}
-              className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 py-2.5 text-sm font-bold text-slate-950 transition-colors"
+              disabled={!multiplayer.inMatch || multiplayer.players.length < 3}
+              className="w-full cursor-pointer inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 py-2.5 text-sm font-bold text-slate-950 transition-colors"
               style={{ fontFamily: 'var(--font-display)' }}
             >
               <Play className="w-4 h-4" />
-              Start Match ({multiplayer.players.length})
+              {multiplayer.players.length < 3
+                ? `Need 3 Players (${multiplayer.players.length}/3)`
+                : `Start Match (${multiplayer.players.length})`}
             </button>
           </div>
 
@@ -745,30 +821,6 @@ export const GameHud: React.FC<GameHudProps> = ({
               Cannot move or use weapons
             </div>
           </div>
-        </div>
-      )}
-      {/* Infection Live Status Badge */}
-      {multiplayer.inMatch && multiplayer.mode === 'infection' && multiplayer.status === 'active' && (
-        <div className="pointer-events-none fixed top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 rounded-xl border border-lime-400/50 bg-[#0c121b]/88 px-4 py-1.5 text-xs shadow-xl">
-          <span
-            className={`font-black uppercase tracking-wider ${
-              hud.infectionRole === 'infected' ? 'text-lime-400' : 'text-sky-300'
-            }`}
-          >
-            {hud.infectionRole === 'infected' ? '☠ INFECTED' : '🛡 SURVIVOR'}
-          </span>
-          <span className="text-slate-500">|</span>
-          <span className="font-mono font-bold text-lime-400">
-            INF {multiplayer.infectedCount ?? 0}
-          </span>
-          <span className="text-[10px] text-slate-400">VS</span>
-          <span className="font-mono font-bold text-sky-300">
-            SUR {multiplayer.survivorCount ?? 0}
-          </span>
-          <span className="text-slate-500">|</span>
-          <span className="font-mono font-bold tabular-nums text-amber-300">
-            {Math.floor(multiplayer.roundTimer / 60)}:{String(multiplayer.roundTimer % 60).padStart(2, '0')}
-          </span>
         </div>
       )}
       {/* Center Crosshair / Right-Click ADS Aim / Sniper Scope Reticle */}
@@ -1041,42 +1093,44 @@ export const GameHud: React.FC<GameHudProps> = ({
                 )}
               </div>
 
-              {/* Wanted Stars + 30s Decay Timer Bar */}
-              <div className="rounded-lg bg-[#0c121b]/88 border border-white/15 px-2 py-1.5 flex flex-col gap-1">
-                <div className="flex items-center justify-between gap-1">
-                  <div className="flex items-center gap-0.5">
-                    {[1, 2, 3, 4, 5].map((n) => {
-                      const active = n <= hud.wantedStars;
-                      const armed = active && hud.wantedStars >= 3;
-                      return (
-                        <Star
-                          key={n}
-                          className={`w-3.5 h-3.5 transition-colors ${
-                            armed
-                              ? 'text-rose-400 fill-rose-500'
-                              : active
-                              ? 'text-amber-300 fill-amber-400'
-                              : 'text-slate-600'
-                          }`}
-                        />
-                      );
-                    })}
+              {/* Wanted Stars + 30s Decay Timer Bar (hidden in minigames) */}
+              {!(multiplayer.inMatch && multiplayer.mode !== 'foa') && (
+                <div className="rounded-lg bg-[#0c121b]/88 border border-white/15 px-2 py-1.5 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-0.5">
+                      {[1, 2, 3, 4, 5].map((n) => {
+                        const active = n <= hud.wantedStars;
+                        const armed = active && hud.wantedStars >= 3;
+                        return (
+                          <Star
+                            key={n}
+                            className={`w-3.5 h-3.5 transition-colors ${
+                              armed
+                                ? 'text-rose-400 fill-rose-500'
+                                : active
+                                ? 'text-amber-300 fill-amber-400'
+                                : 'text-slate-600'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <span className="font-mono tabular-nums text-[10px] font-bold text-slate-300">
+                      {hud.wantedStars > 0 ? `${Math.ceil(hud.wantedDecayTimer)}s` : `${hud.wantedKills % 10}/10`}
+                    </span>
                   </div>
-                  <span className="font-mono tabular-nums text-[10px] font-bold text-slate-300">
-                    {hud.wantedStars > 0 ? `${Math.ceil(hud.wantedDecayTimer)}s` : `${hud.wantedKills % 10}/10`}
-                  </span>
+                  {hud.wantedStars > 0 && (
+                    <div className="h-1 w-full rounded-sm bg-white/10 overflow-hidden">
+                      <div
+                        className={`h-full transition-[width] duration-100 ease-linear ${
+                          hud.wantedStars >= 3 ? 'bg-rose-500' : 'bg-amber-400'
+                        }`}
+                        style={{ width: `${Math.max(0, Math.min(100, (hud.wantedDecayTimer / 30) * 100))}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
-                {hud.wantedStars > 0 && (
-                  <div className="h-1 w-full rounded-sm bg-white/10 overflow-hidden">
-                    <div
-                      className={`h-full transition-[width] duration-100 ease-linear ${
-                        hud.wantedStars >= 3 ? 'bg-rose-500' : 'bg-amber-400'
-                      }`}
-                      style={{ width: `${Math.max(0, Math.min(100, (hud.wantedDecayTimer / 30) * 100))}%` }}
-                    />
-                  </div>
-                )}
-              </div>
+              )}
 
               {/* FFA Team Status Label (directly underneath wanted stars) */}
               {multiplayer.inMatch && multiplayer.mode === 'foa' && (
@@ -1293,6 +1347,59 @@ export const GameHud: React.FC<GameHudProps> = ({
                     </button>
                   );
                 })}
+              </div>
+            )}
+            {multiplayer.inMatch && multiplayer.status === 'ended' && (
+              <div className="pointer-events-none w-fit flex items-center gap-2 rounded-lg border border-amber-400/60 bg-[#0c121b]/92 px-3.5 py-2 text-xs font-bold text-amber-300 shadow-lg whitespace-nowrap">
+                <span>Match Over</span>
+                <span className="text-slate-500">·</span>
+                <span className="text-white">Winner: {multiplayer.winner ?? 'Draw'}</span>
+              </div>
+            )}
+            {multiplayer.inMatch && multiplayer.mode === 'prop_hunt' && multiplayer.status === 'active' && (
+              <div className="pointer-events-none w-fit flex flex-wrap items-center gap-2.5 rounded-lg border border-rose-400/50 bg-[#0c121b]/88 px-3.5 py-1.5 text-xs shadow-lg whitespace-nowrap">
+                <span className="font-black uppercase tracking-wider text-rose-300">
+                  {multiplayer.propHuntPhase === 'hiding' ? 'HIDE PHASE' : 'SEARCH PHASE'}
+                </span>
+                <span className="text-slate-500">|</span>
+                <span className="font-bold text-white">
+                  {multiplayer.myRole === 'prop'
+                    ? multiplayer.myPropDisguised
+                      ? `Prop: ${multiplayer.myPropKind}`
+                      : 'Human (Press H for Props)'
+                    : 'Seeker'}
+                </span>
+                <span className="text-slate-500">|</span>
+                <span className="font-mono font-bold text-sky-300">
+                  Hiders: {multiplayer.players.filter((p) => p.role === 'prop' && p.alive).length}
+                </span>
+                <span className="text-slate-500">|</span>
+                <span className="font-mono font-bold tabular-nums text-amber-300">
+                  {Math.floor(multiplayer.roundTimer / 60)}:{String(multiplayer.roundTimer % 60).padStart(2, '0')}
+                </span>
+              </div>
+            )}
+            {multiplayer.inMatch && multiplayer.mode === 'infection' && multiplayer.status === 'active' && (
+              <div className="pointer-events-none w-fit flex flex-wrap items-center gap-2.5 rounded-lg border border-lime-400/50 bg-[#0c121b]/88 px-3.5 py-1.5 text-xs shadow-lg whitespace-nowrap">
+                <span
+                  className={`font-black uppercase tracking-wider ${
+                    hud.infectionRole === 'infected' ? 'text-lime-400' : 'text-sky-300'
+                  }`}
+                >
+                  {hud.infectionRole === 'infected' ? '☠ INFECTED' : '🛡 SURVIVOR'}
+                </span>
+                <span className="text-slate-500">|</span>
+                <span className="font-mono font-bold text-lime-400">
+                  INF {multiplayer.infectedCount ?? 0}
+                </span>
+                <span className="text-[10px] text-slate-400">VS</span>
+                <span className="font-mono font-bold text-sky-300">
+                  SUR {multiplayer.survivorCount ?? 0}
+                </span>
+                <span className="text-slate-500">|</span>
+                <span className="font-mono font-bold tabular-nums text-amber-300">
+                  {Math.floor(multiplayer.roundTimer / 60)}:{String(multiplayer.roundTimer % 60).padStart(2, '0')}
+                </span>
               </div>
             )}
           </div>
@@ -1714,7 +1821,18 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           {/* Bottom-Center: Weapons 1–9 + Shift-cycled Utility Slot (OR Aircraft Weapons!) */}
           <div className="pointer-events-auto flex flex-col sm:flex-row items-center gap-2 mx-auto">
-            {hud.mode === 'aircraft' ? (
+            {isPropHuntHider ? (
+              <div className="flex items-center gap-2 rounded-xl bg-[#0c121b]/88 border border-rose-400/45 px-3 py-2">
+                <button
+                  onClick={() => setPropMenuOpen((v) => !v)}
+                  className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-purple-500/30 border border-purple-400/60 hover:bg-purple-500/45 px-3 py-1.5 text-xs font-bold text-purple-100 whitespace-nowrap"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>{multiplayer.myPropDisguised ? `Prop: ${multiplayer.myPropKind} (H)` : 'Choose Prop (H)'}</span>
+                </button>
+                <span className="text-[11px] text-slate-300 whitespace-nowrap">No weapons · Utils ready</span>
+              </div>
+            ) : hud.mode === 'aircraft' ? (
               <div className="flex flex-col items-center gap-1.5">
                 <div className="flex items-center gap-1 rounded-xl bg-[#0c121b]/88 border border-white/15 p-1 max-w-[94vw] overflow-x-auto hud-scroll">
                   {WEAPONS.map((w) => {
@@ -1887,6 +2005,69 @@ export const GameHud: React.FC<GameHudProps> = ({
                 ? 'SPRINT (CTRL)'
                 : 'ON FOOT'}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Prop Hunt Disguise Menu (press H while playing as a Hider) */}
+      {isPropHuntHider && propMenuOpen && (
+        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/45 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-purple-400/55 bg-[#0c121b]/95 p-5 shadow-2xl">
+            <div className="flex items-center justify-between gap-3 mb-3">
+              <div>
+                <h3
+                  className="text-base font-bold text-white flex items-center gap-2"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  <Eye className="w-4 h-4 text-purple-300" />
+                  Props Disguise Menu
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Pick a prop to hide completely inside it · Press H or Esc to close
+                </p>
+              </div>
+              <button
+                onClick={() => setPropMenuOpen(false)}
+                className="cursor-pointer rounded-lg border border-white/15 bg-white/5 hover:bg-white/15 px-2.5 py-1 text-xs font-semibold text-slate-300"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {PROP_CHOICES.map((p) => {
+                const selected = multiplayer.myPropDisguised && multiplayer.myPropKind === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    onClick={() => {
+                      onSelectProp(p.id);
+                      setPropMenuOpen(false);
+                    }}
+                    className={`cursor-pointer rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                      selected
+                        ? 'border-purple-400 bg-purple-500/30 text-white'
+                        : 'border-white/10 bg-white/5 text-slate-200 hover:bg-white/12 hover:border-purple-400/50'
+                    }`}
+                  >
+                    <div className="text-sm font-bold">{p.label}</div>
+                    <div className="text-[11px] text-slate-400">{p.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              onClick={() => {
+                onSelectProp('human');
+                setPropMenuOpen(false);
+              }}
+              className={`mt-3 w-full cursor-pointer rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
+                !multiplayer.myPropDisguised
+                  ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200'
+                  : 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/12'
+              }`}
+            >
+              Return to Human Form
+            </button>
           </div>
         </div>
       )}

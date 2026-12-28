@@ -96,6 +96,8 @@ interface Projectile {
   gravity: number;
   kind: 'bullet' | 'rpg' | 'grenade' | 'laser' | 'flame' | 'bomb' | 'missile' | 'cannon' | 'cluster' | 'napalm' | 'rocket';
   targetId?: number;
+  targetKind?: 'static' | 'car' | 'ped' | 'police' | 'remote';
+  targetRemoteId?: string;
   splashRadius: number;
   color: number;
   bounces?: number;
@@ -466,6 +468,9 @@ export class GameEngine {
   private weaponLock: number | null = null;
   private myRole: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected' = 'fighter';
   private myPropDisguise: PropDisguiseKind | null = null;
+  private myPropDisguised = false;
+  private propHuntPhase: 'hiding' | 'searching' = 'hiding';
+  private propMenuOpen = false;
   private localPropMesh: THREE.Group | null = null;
   private localPropKind: PropDisguiseKind | null = null;
   private stormMesh: THREE.Mesh | null = null;
@@ -859,6 +864,7 @@ export class GameEngine {
     this.deathLocation = '';
     this.deathAnimTimer = 0;
     this.clearDeathMarker();
+    this.score = 0;
     this.hp = this.maxHp;
     this.damageFlash = 0;
     this.screenShake = 0;
@@ -1313,6 +1319,7 @@ export class GameEngine {
     this.damageFlash = Math.max(this.damageFlash, Math.min(1, 0.45 + amount / 100));
     if (this.hp <= 0) {
       this.dead = true;
+      this.score = 0;
       this.deathCause = cause;
       this.deathPos.copy(this.getActivePosition());
       this.deathLocation = this.describeLocation(this.deathPos);
@@ -1328,6 +1335,7 @@ export class GameEngine {
       }
       this.sound.updateEngine(false, 0, false);
       this.ridingWithId = null;
+      this.fpWeaponGroup.visible = false;
 
       // Non-FFA gamemodes put eliminated players straight into flying ghost spectator mode
       const isNonFfa = this.mpMode !== 'solo' && this.mpMode !== 'foa';
@@ -1341,7 +1349,6 @@ export class GameEngine {
         this.activeBoatIndex = -1;
         this.activeAircraftIndex = -1;
         this.playerRig.root.visible = false;
-        this.fpWeaponGroup.visible = false;
         this.spectatePos.set(
           this.deathPos.x,
           Math.max(this.world.groundHeightAt(this.deathPos.x, this.deathPos.z) + 18, this.deathPos.y + 18),
@@ -1531,9 +1538,53 @@ export class GameEngine {
     }
   }
 
+  private isPropHuntHider(): boolean {
+    return this.mpMode === 'prop_hunt' && this.myRole === 'prop';
+  }
+
+  private isPropHuntSeekerWaiting(): boolean {
+    return this.mpMode === 'prop_hunt' && this.myRole === 'hunter' && this.propHuntPhase === 'hiding';
+  }
+
+  public setPropHuntState(phase: 'hiding' | 'searching', isDisguised: boolean) {
+    this.propHuntPhase = phase;
+    this.myPropDisguised = isDisguised;
+    if (this.isPropHuntHider() || isDisguised) {
+      this.fpWeaponGroup.visible = false;
+      if (this.currentWeaponMesh) this.currentWeaponMesh.visible = false;
+    } else if (this.currentWeaponMesh) {
+      this.currentWeaponMesh.visible = true;
+    }
+    const allowVeh =
+      this.mpMode === 'solo' ||
+      this.mpMode === 'foa' ||
+      this.mpMode === 'last_man_standing' ||
+      this.mpMode === 'infection' ||
+      (this.mpMode === 'prop_hunt' && this.myRole === 'hunter' && this.propHuntPhase === 'searching');
+    if (allowVeh !== this.vehiclesEnabled) {
+      this.vehiclesEnabled = allowVeh;
+      this.applyVehiclesVisibility();
+    }
+    if ((this.isPropHuntHider() || this.isPropHuntSeekerWaiting()) && (this.mode !== 'foot' || this.ridingWithId)) {
+      this.ejectFromVehicleToFoot();
+    }
+  }
+
+  public setPropMenuOpen(open: boolean) {
+    this.propMenuOpen = open;
+    if (open) {
+      this.mouseDown = false;
+      this.rightMouseDown = false;
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+  }
+
   private canUseVehicles(): boolean {
     if (!this.vehiclesEnabled) return false;
     if (this.mpMode === 'infection' && this.myRole === 'infected') return false;
+    if (this.isPropHuntHider() || this.isPropHuntSeekerWaiting()) return false;
     return true;
   }
 
@@ -1600,8 +1651,8 @@ export class GameEngine {
     }
     if (!this.infectionSkySprite) {
       const canvas = document.createElement('canvas');
-      canvas.width = 1024;
-      canvas.height = 280;
+      canvas.width = 1440;
+      canvas.height = 320;
       const tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       const mat = new THREE.SpriteMaterial({
@@ -1612,7 +1663,7 @@ export class GameEngine {
       });
       const sprite = new THREE.Sprite(mat);
       sprite.position.set(0, 1150, 0);
-      sprite.scale.set(2800, 760, 1);
+      sprite.scale.set(3240, 720, 1);
       sprite.frustumCulled = false;
       sprite.userData.canvas = canvas;
       this.scene.add(sprite);
@@ -1629,28 +1680,38 @@ export class GameEngine {
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.78)';
       ctx.strokeStyle = '#84cc16';
       ctx.lineWidth = 8;
       ctx.beginPath();
-      ctx.roundRect(18, 18, canvas.width - 36, canvas.height - 36, 28);
+      ctx.roundRect(18, 18, canvas.width - 36, canvas.height - 36, 30);
       ctx.fill();
       ctx.stroke();
 
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(64, 128);
+      ctx.lineTo(canvas.width - 64, 128);
+      ctx.stroke();
+
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       ctx.font = '900 44px sans-serif';
       ctx.fillStyle = '#e2e8f0';
-      ctx.fillText(`INFECTION  ·  ${clock}`, canvas.width / 2, 86);
+      ctx.fillText(`INFECTION  ·  ${clock}`, canvas.width / 2, 76, canvas.width - 120);
 
-      ctx.font = '900 76px sans-serif';
+      ctx.font = '900 66px sans-serif';
       ctx.fillStyle = '#84cc16';
-      ctx.fillText(`INFECTED: ${this.infectionInfectedCount}`, canvas.width * 0.28, 198);
+      ctx.fillText(`INFECTED: ${this.infectionInfectedCount}`, 320, 214, 520);
+
       ctx.fillStyle = '#94a3b8';
-      ctx.font = '800 50px sans-serif';
-      ctx.fillText('VS', canvas.width * 0.5, 194);
-      ctx.font = '900 76px sans-serif';
+      ctx.font = '800 44px sans-serif';
+      ctx.fillText('VS', canvas.width / 2, 214);
+
+      ctx.font = '900 66px sans-serif';
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(`SURVIVORS: ${this.infectionSurvivorCount}`, canvas.width * 0.73, 198);
+      ctx.fillText(`SURVIVORS: ${this.infectionSurvivorCount}`, 1120, 214, 520);
     }
     const mat = this.infectionSkySprite.material as THREE.SpriteMaterial;
     if (mat.map) mat.map.needsUpdate = true;
@@ -1674,8 +1735,16 @@ export class GameEngine {
 
   public toggleFirstPerson() {
     this.firstPerson = !this.firstPerson;
-    this.playerRig.root.visible = this.mode === 'foot' && !this.firstPerson;
-    this.fpWeaponGroup.visible = this.firstPerson && (this.mode === 'foot' || this.activeWeaponSlot > 1);
+    const hideBody = this.myRole === 'prop' && this.myPropDisguised && this.mpMode === 'prop_hunt';
+    this.playerRig.root.visible = this.mode === 'foot' && !this.firstPerson && !this.dead && !this.spectating && !hideBody;
+    this.fpWeaponGroup.visible =
+      this.firstPerson &&
+      !this.dead &&
+      !this.spectating &&
+      !this.isPropHuntHider() &&
+      !this.myPropDisguised &&
+      !this.isPropHuntSeekerWaiting() &&
+      (this.mode === 'foot' || this.activeWeaponSlot > 1);
     if (this.firstPerson) {
       if (this.mode === 'foot') {
         this.camPitch = THREE.MathUtils.clamp(this.camPitch, -1.25, 1.25);
@@ -1959,8 +2028,8 @@ export class GameEngine {
       if (this.mode === 'boat') {
         this.mode = 'foot';
         this.activeBoatIndex = -1;
-        this.playerRig.root.visible = !this.firstPerson;
-        this.fpWeaponGroup.visible = this.firstPerson;
+        this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+        this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       }
       this.playerPos.set(sx, this.world.groundHeightAt(sx, sz), sz);
       this.playerVel.set(0, 0, 0);
@@ -1976,6 +2045,14 @@ export class GameEngine {
   }
 
   public equipWeapon(slot: number) {
+    if (this.isPropHuntHider()) {
+      this.activeWeaponSlot = 1;
+      this.fpWeaponGroup.visible = false;
+      if (this.currentWeaponMesh) this.currentWeaponMesh.visible = false;
+      this.setKillFeed('Hiders cannot use weapons! Press H for Props · Shift/0 for Utilities');
+      this.pushHudSnapshot();
+      return;
+    }
     const requested = Math.max(1, Math.min(9, slot));
     const clamped = this.weaponLock !== null ? this.weaponLock : requested;
     this.activeWeaponSlot = clamped;
@@ -1994,7 +2071,7 @@ export class GameEngine {
     this.fpWeaponMesh.rotation.y = Math.PI;
     this.fpWeaponMesh.scale.setScalar(1.12);
     this.fpWeaponGroup.add(this.fpWeaponMesh);
-    this.fpWeaponGroup.visible = this.firstPerson && (this.mode === 'foot' || this.activeWeaponSlot > 1);
+    this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating && !this.isPropHuntHider() && !this.myPropDisguised && (this.mode === 'foot' || this.activeWeaponSlot > 1);
 
     this.sound.playCycle();
     this.pushHudSnapshot();
@@ -2008,7 +2085,7 @@ export class GameEngine {
   }
 
   public triggerUtility() {
-    if (this.dead || this.stunTimer > 0) return;
+    if (this.dead || this.stunTimer > 0 || this.isPropHuntSeekerWaiting()) return;
     const idx = this.activeUtilityIndex;
     const util = UTILITIES[idx];
     if (this.utilityCooldowns[idx] > 0) return;
@@ -2218,8 +2295,8 @@ export class GameEngine {
       this.mode = 'foot';
       this.playerPos.set(exitX, midair ? Math.max(gY, curY + 2) : gY, exitZ);
       this.playerRig.root.position.copy(this.playerPos);
-      this.playerRig.root.visible = !this.firstPerson;
-      this.fpWeaponGroup.visible = this.firstPerson;
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       if (midair) {
         const bailLaunchVy = Math.sqrt(2 * PLAYER_GRAVITY * 25 * WORLD_UNITS_PER_REAL_METER);
         this.playerVel.set(rightX * 14, bailLaunchVy, rightZ * 14);
@@ -2254,8 +2331,8 @@ export class GameEngine {
       this.playerPos.set(ex, this.world.groundHeightAt(ex, ez), ez);
       this.playerYaw = st.yaw;
       this.playerRig.root.position.copy(this.playerPos);
-      this.playerRig.root.visible = !this.firstPerson;
-      this.fpWeaponGroup.visible = this.firstPerson;
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       this.activeCarIndex = -1;
       this.sound.playCycle();
       this.pushHudSnapshot();
@@ -2271,8 +2348,8 @@ export class GameEngine {
       this.playerPos.set(ex, this.world.groundHeightAt(ex, ez), ez);
       this.playerYaw = st.yaw;
       this.playerRig.root.position.copy(this.playerPos);
-      this.playerRig.root.visible = !this.firstPerson;
-      this.fpWeaponGroup.visible = this.firstPerson;
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       this.activeBikeIndex = -1;
       this.sound.playCycle();
       this.pushHudSnapshot();
@@ -2319,8 +2396,8 @@ export class GameEngine {
       }
       this.playerYaw = st.yaw;
       this.playerRig.root.position.copy(this.playerPos);
-      this.playerRig.root.visible = !this.firstPerson;
-      this.fpWeaponGroup.visible = this.firstPerson;
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       this.activeBoatIndex = -1;
       this.sound.playCycle();
       this.pushHudSnapshot();
@@ -2343,8 +2420,8 @@ export class GameEngine {
       );
       this.playerYaw = st.yaw;
       this.playerRig.root.position.copy(this.playerPos);
-      this.playerRig.root.visible = !this.firstPerson;
-      this.fpWeaponGroup.visible = this.firstPerson;
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       this.mode = 'foot';
 
       if (midair) {
@@ -2763,7 +2840,7 @@ export class GameEngine {
 
   // Weapon & Combat Logic
   private fireCurrentWeapon() {
-    if (this.fireCooldown > 0 || this.stunTimer > 0) return;
+    if (this.fireCooldown > 0 || this.stunTimer > 0 || this.propMenuOpen || this.isPropHuntHider() || this.isPropHuntSeekerWaiting()) return;
     const def = WEAPONS[this.activeWeaponSlot - 1];
     this.fireCooldown = def.fireRate;
     this.sound.playWeapon(def.id);
@@ -2826,31 +2903,33 @@ export class GameEngine {
           }
         }
         const pHitR = (NPC_PED_RADIUS + 4.5) * (NPC_PED_RADIUS + 4.5);
-        for (let i = 0; i < NPC_PED_COUNT; i++) {
-          if (!this.npcPedAlive[i]) continue;
-          const dx = this.npcPedX[i] - origin.x;
-          const dz = this.npcPedZ[i] - origin.z;
-          if (dx * dx + dz * dz < pHitR) {
-            const dy = this.npcPedY[i] + 2.0 - origin.y;
+        if (this.npcsEnabled) {
+          for (let i = 0; i < NPC_PED_COUNT; i++) {
+            if (!this.npcPedAlive[i]) continue;
+            const dx = this.npcPedX[i] - origin.x;
+            const dz = this.npcPedZ[i] - origin.z;
+            if (dx * dx + dz * dz < pHitR) {
+              const dy = this.npcPedY[i] + 2.0 - origin.y;
+              if (dx * dx + dy * dy + dz * dz < pHitR) {
+                this.damageNpcPersonIdx(i, def.damage, 'KO Punch');
+                this.spawnBurst(_v3.set(this.npcPedX[i], this.npcPedY[i] + 2.0, this.npcPedZ[i]), 0xfbbf24, 6, 9);
+              }
+            }
+          }
+          for (let i = 0; i < this.islandPeople.length; i++) {
+            const ip = this.islandPeople[i];
+            if (!ip.alive) continue;
+            const dx = ip.x - origin.x;
+            const dy = 2.0 - origin.y;
+            const dz = ip.z - origin.z;
             if (dx * dx + dy * dy + dz * dz < pHitR) {
-              this.damageNpcPersonIdx(i, def.damage, 'KO Punch');
-              this.spawnBurst(_v3.set(this.npcPedX[i], this.npcPedY[i] + 2.0, this.npcPedZ[i]), 0xfbbf24, 6, 9);
+              this.damageIslandPerson(i, def.damage, 'KO Punch');
+              this.spawnBurst(_v3.set(ip.x, 2.0, ip.z), ip.kind === 'cyber_robo' ? 0x06b6d4 : 0xfbbf24, 8, 10);
             }
           }
         }
-        for (let i = 0; i < this.islandPeople.length; i++) {
-          const ip = this.islandPeople[i];
-          if (!ip.alive) continue;
-          const dx = ip.x - origin.x;
-          const dy = 2.0 - origin.y;
-          const dz = ip.z - origin.z;
-          if (dx * dx + dy * dy + dz * dz < pHitR) {
-            this.damageIslandPerson(i, def.damage, 'KO Punch');
-            this.spawnBurst(_v3.set(ip.x, 2.0, ip.z), ip.kind === 'cyber_robo' ? 0x06b6d4 : 0xfbbf24, 8, 10);
-          }
-        }
         const cHitR = (NPC_CAR_RADIUS + 4.8) * (NPC_CAR_RADIUS + 4.8);
-        if (this.vehiclesEnabled) {
+        if (this.vehiclesEnabled && this.npcsEnabled) {
           for (let i = 0; i < NPC_CAR_COUNT; i++) {
             if (!this.npcCarAlive[i]) continue;
             const dx = this.npcCarX[i] - origin.x;
@@ -3001,7 +3080,7 @@ export class GameEngine {
     }
 
     const carRadSq = (NPC_CAR_RADIUS + 1.4) * (NPC_CAR_RADIUS + 1.4);
-    if (this.vehiclesEnabled) {
+    if (this.vehiclesEnabled && this.npcsEnabled) {
       for (let i = 0; i < NPC_CAR_COUNT; i++) {
         if (!this.npcCarAlive[i]) continue;
         const tx = this.npcCarX[i] - origin.x;
@@ -3019,39 +3098,41 @@ export class GameEngine {
     }
 
     const pedRadSq = (NPC_PED_RADIUS + 1.2) * (NPC_PED_RADIUS + 1.2);
-    for (let i = 0; i < NPC_PED_COUNT; i++) {
-      if (!this.npcPedAlive[i]) continue;
-      const tx = this.npcPedX[i] - origin.x;
-      const ty = this.npcPedY[i] + 2.2 - origin.y;
-      const tz = this.npcPedZ[i] - origin.z;
-      const proj = tx * dir.x + ty * dir.y + tz * dir.z;
-      if (proj < 0 || proj > hitDist) continue;
-      const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
-      if (perpSq <= pedRadSq) {
-        hitDist = proj;
-        hitKind = 'person';
-        hitPedIdx = i;
-      }
-    }
-
     let hitIslandIdx = -1;
-    const islandRadSq = 3.2 * 3.2;
-    for (let i = 0; i < this.islandPeople.length; i++) {
-      const ip = this.islandPeople[i];
-      if (!ip.alive) continue;
-      const tx = ip.x - origin.x;
-      const ty = 2.1 - origin.y;
-      const tz = ip.z - origin.z;
-      const proj = tx * dir.x + ty * dir.y + tz * dir.z;
-      if (proj < 0 || proj > hitDist) continue;
-      const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
-      if (perpSq <= islandRadSq) {
-        hitDist = proj;
-        hitKind = 'person';
-        hitPedIdx = -1;
-        hitCarIdx = -1;
-        hitTarget = null;
-        hitIslandIdx = i;
+    if (this.npcsEnabled) {
+      for (let i = 0; i < NPC_PED_COUNT; i++) {
+        if (!this.npcPedAlive[i]) continue;
+        const tx = this.npcPedX[i] - origin.x;
+        const ty = this.npcPedY[i] + 2.2 - origin.y;
+        const tz = this.npcPedZ[i] - origin.z;
+        const proj = tx * dir.x + ty * dir.y + tz * dir.z;
+        if (proj < 0 || proj > hitDist) continue;
+        const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
+        if (perpSq <= pedRadSq) {
+          hitDist = proj;
+          hitKind = 'person';
+          hitPedIdx = i;
+        }
+      }
+
+      const islandRadSq = 3.2 * 3.2;
+      for (let i = 0; i < this.islandPeople.length; i++) {
+        const ip = this.islandPeople[i];
+        if (!ip.alive) continue;
+        const tx = ip.x - origin.x;
+        const ty = 2.1 - origin.y;
+        const tz = ip.z - origin.z;
+        const proj = tx * dir.x + ty * dir.y + tz * dir.z;
+        if (proj < 0 || proj > hitDist) continue;
+        const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
+        if (perpSq <= islandRadSq) {
+          hitDist = proj;
+          hitKind = 'person';
+          hitPedIdx = -1;
+          hitCarIdx = -1;
+          hitTarget = null;
+          hitIslandIdx = i;
+        }
       }
     }
 
@@ -3150,17 +3231,19 @@ export class GameEngine {
     let bestX = 0;
     let bestY = 0;
     let bestZ = 0;
+    let bestPriority = Infinity;
     let bestScore = Infinity;
     let found = false;
-    const considerXYZ = (px: number, py: number, pz: number) => {
+    const considerXYZ = (px: number, py: number, pz: number, priority: number) => {
       const dx = px - st.pos.x;
       const dy = py - st.pos.y;
       const dz = pz - st.pos.z;
       const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 > 520 * 520 || d2 < 36) return;
+      if (d2 > 680 * 680 || d2 < 36) return;
       const dist = Math.sqrt(d2);
       const dot = (dx * noseDir.x + dy * noseDir.y + dz * noseDir.z) / dist;
-      if (dot > 0.62 && dist < bestScore) {
+      if (dot > 0.62 && (priority < bestPriority || (priority === bestPriority && dist < bestScore))) {
+        bestPriority = priority;
         bestScore = dist;
         bestX = dx / dist;
         bestY = dy / dist;
@@ -3168,12 +3251,22 @@ export class GameEngine {
         found = true;
       }
     };
-    for (const t of this.world.targets) if (t.alive) considerXYZ(t.position.x, t.position.y, t.position.z);
-    for (let i = 0; i < NPC_CAR_COUNT; i += 2) {
-      if (this.npcCarAlive[i]) considerXYZ(this.npcCarX[i], this.npcCarY[i], this.npcCarZ[i]);
+    for (const rp of this.remotePlayers) {
+      if (!rp.alive || this.isFriendlyTarget(rp) || (this.mpMode === 'prop_hunt' && rp.role === 'prop')) continue;
+      const isInfectedTarget = this.mpMode === 'infection' && rp.role === 'infected';
+      considerXYZ(rp.x, rp.y + (rp.vehicleKind ? 1.8 : 2.0), rp.z, rp.vehicleKind || isInfectedTarget ? 0 : 1);
     }
-    for (let i = 0; i < NPC_PED_COUNT; i += 4) {
-      if (this.npcPedAlive[i]) considerXYZ(this.npcPedX[i], this.npcPedY[i], this.npcPedZ[i]);
+    for (const pu of this.policeUnits) {
+      considerXYZ(pu.pos.x, pu.pos.y + (pu.kind === 'car' || pu.kind === 'boat' ? 1.5 : 0), pu.pos.z, 1);
+    }
+    for (const t of this.world.targets) if (t.alive) considerXYZ(t.position.x, t.position.y, t.position.z, 2);
+    if (this.npcsEnabled) {
+      for (let i = 0; i < NPC_CAR_COUNT; i += 2) {
+        if (this.npcCarAlive[i]) considerXYZ(this.npcCarX[i], this.npcCarY[i], this.npcCarZ[i], 3);
+      }
+      for (let i = 0; i < NPC_PED_COUNT; i += 4) {
+        if (this.npcPedAlive[i]) considerXYZ(this.npcPedX[i], this.npcPedY[i], this.npcPedZ[i], 3);
+      }
     }
     if (found) {
       return new THREE.Vector3(bestX, bestY, bestZ).normalize();
@@ -3251,12 +3344,30 @@ export class GameEngine {
     const rig = this.aircraftRigs[this.activeAircraftIndex];
     const euler = new THREE.Euler(st.pitch, st.yaw, st.roll, 'YXZ');
     const dir = this.getAircraftAimDir(isHeli);
-    const lockRange = isHeli ? 940 : 680;
+    const lockRange = isHeli ? 1100 : 850;
     const lockRangeSq = lockRange * lockRange;
     const minDot = isHeli ? 0.05 : 0.25;
 
-    const candidates: Array<{ id: number; dist: number }> = [];
-    const considerLockXYZ = (id: number, px: number, py: number, pz: number) => {
+    interface LockCandidate {
+      kind: 'static' | 'car' | 'ped' | 'police' | 'remote';
+      id?: number;
+      remoteId?: string;
+      label: string;
+      priority: number;
+      dist: number;
+    }
+
+    const candidates: LockCandidate[] = [];
+    const considerLockXYZ = (
+      kind: LockCandidate['kind'],
+      px: number,
+      py: number,
+      pz: number,
+      priority: number,
+      label: string,
+      id?: number,
+      remoteId?: string
+    ) => {
       const dx = px - st.pos.x;
       const dy = py - st.pos.y;
       const dz = pz - st.pos.z;
@@ -3265,31 +3376,78 @@ export class GameEngine {
         const dist = Math.sqrt(d2);
         const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / dist;
         if (dot > minDot) {
-          candidates.push({ id, dist });
+          candidates.push({ kind, id, remoteId, label, priority, dist });
         }
       }
     };
+
+    // Priority 0: enemy player-controlled vehicles, enemy players & infected
+    for (const rp of this.remotePlayers) {
+      if (!rp.alive || this.isFriendlyTarget(rp) || (this.mpMode === 'prop_hunt' && rp.role === 'prop')) continue;
+      const isVeh = Boolean(rp.vehicleKind);
+      const isInfectedTarget = this.mpMode === 'infection' && rp.role === 'infected';
+      const label = isInfectedTarget
+        ? `Infected: ${rp.username}`
+        : isVeh
+        ? `${rp.username}'s ${rp.vehicleKind}`
+        : rp.username;
+      considerLockXYZ(
+        'remote',
+        rp.x,
+        rp.y + (isVeh ? 1.8 : 2.0),
+        rp.z,
+        0,
+        label,
+        undefined,
+        rp.id
+      );
+    }
+
+    // Priority 1: police vehicles (cars, boats, helicopters, fighter jets)
+    for (const pu of this.policeUnits) {
+      const puLabel =
+        pu.kind === 'jet' ? 'Police Jet' : pu.kind === 'heli' ? 'Police Heli' : pu.kind === 'boat' ? 'Police Boat' : 'Police Car';
+      considerLockXYZ(
+        'police',
+        pu.pos.x,
+        pu.pos.y + (pu.kind === 'car' || pu.kind === 'boat' ? 1.5 : 0),
+        pu.pos.z,
+        1,
+        puLabel,
+        pu.id
+      );
+    }
+
+    // Priority 2: static targets
     for (const t of this.world.targets) {
-      if (t.alive) considerLockXYZ(t.id, t.position.x, t.position.y, t.position.z);
+      if (t.alive) considerLockXYZ('static', t.position.x, t.position.y, t.position.z, 2, 'Target', t.id);
     }
-    for (let i = 0; i < NPC_CAR_COUNT; i++) {
-      if (this.npcCarAlive[i] && candidates.length < 40) {
-        considerLockXYZ(CAR_ID_BASE + i, this.npcCarX[i], this.npcCarY[i], this.npcCarZ[i]);
+
+    // Priority 3: NPC traffic cars & pedestrians (skipped when npcsEnabled is false)
+    if (this.npcsEnabled) {
+      for (let i = 0; i < NPC_CAR_COUNT; i++) {
+        if (this.npcCarAlive[i] && candidates.length < 48) {
+          considerLockXYZ('car', this.npcCarX[i], this.npcCarY[i], this.npcCarZ[i], 3, 'Traffic Car', CAR_ID_BASE + i);
+        }
+      }
+      for (let i = 0; i < NPC_PED_COUNT; i += 2) {
+        if (this.npcPedAlive[i] && candidates.length < 58) {
+          considerLockXYZ('ped', this.npcPedX[i], this.npcPedY[i], this.npcPedZ[i], 3, 'Target', PED_ID_BASE + i);
+        }
       }
     }
-    for (let i = 0; i < NPC_PED_COUNT; i += 2) {
-      if (this.npcPedAlive[i] && candidates.length < 50) {
-        considerLockXYZ(PED_ID_BASE + i, this.npcPedX[i], this.npcPedY[i], this.npcPedZ[i]);
-      }
-    }
-    candidates.sort((a, b) => a.dist - b.dist);
+    candidates.sort((a, b) => a.priority - b.priority || a.dist - b.dist);
 
     const volleyPoints = isHeli && rig.missilePoints.length > 0 ? rig.missilePoints : [new THREE.Vector3(0, -1.2, 5)];
     let lockedCount = 0;
+    let firstLockedLabel: string | null = null;
 
     volleyPoints.forEach((mp, idx) => {
-      const targetId = candidates[idx]?.id ?? candidates[0]?.id;
-      if (targetId !== undefined) lockedCount++;
+      const pick = candidates[idx] ?? candidates[0];
+      if (pick) {
+        lockedCount++;
+        if (!firstLockedLabel) firstLockedLabel = pick.label;
+      }
       const origin = isHeli
         ? mp.clone().applyEuler(euler).add(st.pos)
         : st.pos.clone().add(_v2.set(0, -1.2, 0)).addScaledVector(dir, 5);
@@ -3302,21 +3460,24 @@ export class GameEngine {
 
       this.projectiles.push({
         mesh,
-        vel: dir.clone().multiplyScalar(isHeli ? 280 : 220),
+        vel: dir.clone().multiplyScalar(isHeli ? 300 : 250),
         life: 5.5,
         maxLife: 5.5,
         damage: isHeli ? 290 : 240,
         radius: 2.5,
         gravity: 0,
         kind: 'missile',
-        targetId,
+        targetId: pick?.id,
+        targetKind: pick?.kind,
+        targetRemoteId: pick?.remoteId,
         splashRadius: isHeli ? 28 : 24,
         color: 0xef4444,
       });
     });
 
     if (lockedCount > 0) {
-      this.setKillFeed(isHeli ? 'Twin Hellfire Locked!' : 'Missile Locked!');
+      const prefix = isHeli ? 'Twin Hellfire Locked' : 'Missile Locked';
+      this.setKillFeed(firstLockedLabel ? `${prefix}: ${firstLockedLabel}!` : `${prefix}!`);
     }
   }
 
@@ -3524,37 +3685,39 @@ export class GameEngine {
         this.damageTarget(t, damage);
       }
     }
-    const carR2 = (radius + NPC_CAR_RADIUS) * (radius + NPC_CAR_RADIUS);
-    for (let i = 0; i < NPC_CAR_COUNT; i++) {
-      if (!this.npcCarAlive[i]) continue;
-      const dx = this.npcCarX[i] - pos.x;
-      const dy = this.npcCarY[i] - pos.y;
-      const dz = this.npcCarZ[i] - pos.z;
-      if (dx * dx + dy * dy + dz * dz <= carR2) {
-        this.damageNpcCarIdx(i, damage);
+    if (this.npcsEnabled) {
+      const carR2 = (radius + NPC_CAR_RADIUS) * (radius + NPC_CAR_RADIUS);
+      for (let i = 0; i < NPC_CAR_COUNT; i++) {
+        if (!this.npcCarAlive[i]) continue;
+        const dx = this.npcCarX[i] - pos.x;
+        const dy = this.npcCarY[i] - pos.y;
+        const dz = this.npcCarZ[i] - pos.z;
+        if (dx * dx + dy * dy + dz * dz <= carR2) {
+          this.damageNpcCarIdx(i, damage);
+        }
       }
-    }
-    const pedR2 = (radius + NPC_PED_RADIUS) * (radius + NPC_PED_RADIUS);
-    const panicR2 = (radius + 60) * (radius + 60);
-    for (let i = 0; i < NPC_PED_COUNT; i++) {
-      if (!this.npcPedAlive[i]) continue;
-      const dx = this.npcPedX[i] - pos.x;
-      const dz = this.npcPedZ[i] - pos.z;
-      const d2 = dx * dx + dz * dz;
-      if (d2 <= pedR2) {
-        this.damageNpcPersonIdx(i, damage);
-      } else if (d2 < panicR2) {
-        this.npcPedPanic[i] = 4.5;
+      const pedR2 = (radius + NPC_PED_RADIUS) * (radius + NPC_PED_RADIUS);
+      const panicR2 = (radius + 60) * (radius + 60);
+      for (let i = 0; i < NPC_PED_COUNT; i++) {
+        if (!this.npcPedAlive[i]) continue;
+        const dx = this.npcPedX[i] - pos.x;
+        const dz = this.npcPedZ[i] - pos.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 <= pedR2) {
+          this.damageNpcPersonIdx(i, damage);
+        } else if (d2 < panicR2) {
+          this.npcPedPanic[i] = 4.5;
+        }
       }
-    }
-    for (let i = 0; i < this.islandPeople.length; i++) {
-      const ip = this.islandPeople[i];
-      if (!ip.alive) continue;
-      const dx = ip.x - pos.x;
-      const dy = 2.0 - pos.y;
-      const dz = ip.z - pos.z;
-      if (dx * dx + dy * dy + dz * dz <= pedR2) {
-        this.damageIslandPerson(i, damage);
+      for (let i = 0; i < this.islandPeople.length; i++) {
+        const ip = this.islandPeople[i];
+        if (!ip.alive) continue;
+        const dx = ip.x - pos.x;
+        const dy = 2.0 - pos.y;
+        const dz = ip.z - pos.z;
+        if (dx * dx + dy * dy + dz * dz <= pedR2) {
+          this.damageIslandPerson(i, damage);
+        }
       }
     }
     for (let i = this.policeUnits.length - 1; i >= 0; i--) {
@@ -3691,7 +3854,7 @@ export class GameEngine {
   }
 
   private damageNpcCarIdx(i: number, dmg: number, label = 'Traffic Wreck') {
-    if (!this.vehiclesEnabled || !this.npcCarAlive[i]) return;
+    if (!this.npcsEnabled || !this.vehiclesEnabled || !this.npcCarAlive[i]) return;
     this.npcCarHp[i] -= dmg;
     this.hitMarkerTimer = 0.22;
     this.sound.playHit();
@@ -3729,7 +3892,7 @@ export class GameEngine {
   }
 
   private damageNpcPersonIdx(i: number, dmg: number, label = 'Target Down') {
-    if (!this.npcPedAlive[i]) return;
+    if (!this.npcsEnabled || !this.npcPedAlive[i]) return;
     this.npcPedHp[i] -= dmg;
     this.npcPedPanic[i] = 4.0;
     this.hitMarkerTimer = 0.22;
@@ -4081,6 +4244,7 @@ export class GameEngine {
   }
 
   private damageIslandPerson(idx: number, dmg: number, label?: string) {
+    if (!this.npcsEnabled) return;
     const ip = this.islandPeople[idx];
     if (!ip || !ip.alive) return;
     ip.hp -= dmg;
@@ -4110,7 +4274,12 @@ export class GameEngine {
     }
   }
 
+  private isWantedEnabled(): boolean {
+    return this.mpMode === 'solo' || this.mpMode === 'foa';
+  }
+
   private registerWantedKill() {
+    if (!this.npcsEnabled || !this.isWantedEnabled()) return;
     this.wantedKills++;
     this.wantedDecayTimer = 30;
     const newStars = Math.min(5, Math.floor(this.wantedKills / 10));
@@ -4382,6 +4551,15 @@ export class GameEngine {
   }
 
   private updatePolice(dt: number, ap: THREE.Vector3) {
+    if (!this.isWantedEnabled()) {
+      if (this.wantedStars > 0 || this.wantedKills > 0 || this.policeUnits.length > 0) {
+        this.wantedStars = 0;
+        this.wantedKills = 0;
+        this.wantedDecayTimer = 0;
+        this.clearPoliceUnits();
+      }
+      return;
+    }
     if (this.wantedStars <= 0) {
       if (this.policeUnits.length > 0) this.clearPoliceUnits();
       return;
@@ -5413,6 +5591,7 @@ export class GameEngine {
 
     // Ghost Spectator Mode (non-FFA death): fly freely around as an invisible ghost and watch others play!
     if (this.dead && this.spectating) {
+      this.fpWeaponGroup.visible = false;
       const fwdIn =
         (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
         (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
@@ -5458,6 +5637,7 @@ export class GameEngine {
 
     // Dead state: 5-second cinematic animation focusing on exact location & cause, then keep orbiting behind death card
     if (this.dead) {
+      this.fpWeaponGroup.visible = false;
       if (this.deathAnimTimer > 0) {
         this.deathAnimTimer = Math.max(0, this.deathAnimTimer - dt);
         this.deathHudTick += dt;
@@ -5605,9 +5785,16 @@ export class GameEngine {
     const ap = this.getActivePosition();
     this.zone = this.world.getZoneAt(ap.x, ap.z);
 
-    // Wanted system & police pursuit AI (disabled in Infection mode!)
-    if (this.npcsEnabled) {
+    // Wanted system & police pursuit AI (disabled in minigames!)
+    if (this.isWantedEnabled()) {
       this.updatePolice(dt, ap);
+    } else if (this.policeUnits.length > 0 || this.wantedStars > 0 || this.wantedKills > 0) {
+      this.wantedStars = 0;
+      this.wantedKills = 0;
+      this.wantedDecayTimer = 0;
+      this.clearPoliceUnits();
+    }
+    if (this.npcsEnabled) {
       this.updateIslandPeople(dt);
     }
 
@@ -5629,8 +5816,8 @@ export class GameEngine {
       const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
       if (!driver || !driver.alive || !driver.vehicleKind || !this.isTeammate(driver)) {
         this.ridingWithId = null;
-        this.playerRig.root.visible = !this.firstPerson;
-        this.fpWeaponGroup.visible = this.firstPerson;
+        this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+        this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
       } else {
         this.nearbyInteractPrompt = `Riding with ${driver.username} (${this.getRemoteVehicleName(driver)}) · Press E to exit`;
       }
@@ -5720,7 +5907,7 @@ export class GameEngine {
       }
     }
 
-    const stunned = this.stunTimer > 0;
+    const stunned = this.stunTimer > 0 || this.isPropHuntSeekerWaiting();
     const fwdInput = stunned ? 0 :
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
@@ -6195,7 +6382,7 @@ export class GameEngine {
     shadow.rotation.z = -st.yaw;
 
     // Fast flat-array hit checks against 100x crowds (2x radii!)
-    if (Math.abs(st.speedMph) > 15) {
+    if (this.npcsEnabled && Math.abs(st.speedMph) > 15) {
       const pR2 = (NPC_PED_RADIUS + 4.4) * (NPC_PED_RADIUS + 4.4);
       for (let i = 0; i < NPC_PED_COUNT; i++) {
         if (!this.npcPedAlive[i]) continue;
@@ -6206,7 +6393,7 @@ export class GameEngine {
         }
       }
     }
-    if (Math.abs(st.speedMph) > 25) {
+    if (this.npcsEnabled && Math.abs(st.speedMph) > 25) {
       const cR2 = (NPC_CAR_RADIUS + 4.8) * (NPC_CAR_RADIUS + 4.8);
       for (let i = 0; i < NPC_CAR_COUNT; i++) {
         if (!this.npcCarAlive[i]) continue;
@@ -6403,13 +6590,15 @@ export class GameEngine {
     shadow.rotation.z = -st.yaw;
 
     if (Math.abs(st.speedMph) > 15) {
-      const pR2 = (NPC_PED_RADIUS + 2.4) * (NPC_PED_RADIUS + 2.4);
-      for (let i = 0; i < NPC_PED_COUNT; i++) {
-        if (!this.npcPedAlive[i]) continue;
-        const dx = this.npcPedX[i] - st.pos.x;
-        const dz = this.npcPedZ[i] - st.pos.z;
-        if (dx * dx + dz * dz < pR2 && Math.abs(this.npcPedY[i] - st.pos.y) < 5) {
-          this.damageNpcPersonIdx(i, 200, 'Roadkill');
+      if (this.npcsEnabled) {
+        const pR2 = (NPC_PED_RADIUS + 2.4) * (NPC_PED_RADIUS + 2.4);
+        for (let i = 0; i < NPC_PED_COUNT; i++) {
+          if (!this.npcPedAlive[i]) continue;
+          const dx = this.npcPedX[i] - st.pos.x;
+          const dz = this.npcPedZ[i] - st.pos.z;
+          if (dx * dx + dz * dz < pR2 && Math.abs(this.npcPedY[i] - st.pos.y) < 5) {
+            this.damageNpcPersonIdx(i, 200, 'Roadkill');
+          }
         }
       }
       for (const t of this.world.targets) {
@@ -6427,7 +6616,7 @@ export class GameEngine {
     const bikeCarR = NPC_CAR_RADIUS + 2.2;
     const bikeCarR2 = bikeCarR * bikeCarR;
     const bikeImpactMph = Math.round(Math.abs(st.speedMph));
-    for (let i = 0; i < NPC_CAR_COUNT; i++) {
+    for (let i = 0; this.npcsEnabled && i < NPC_CAR_COUNT; i++) {
       if (!this.npcCarAlive[i]) continue;
       const dx = st.pos.x - this.npcCarX[i];
       const dz = st.pos.z - this.npcCarZ[i];
@@ -7126,7 +7315,13 @@ export class GameEngine {
         targetFov = isAiming ? (isSniper ? 18 : 42) : isSprinting ? 82 : 76;
 
         // First-person weapon viewmodel kept strictly beyond camera.near (0.8) so it never clips
-        this.fpWeaponGroup.visible = !(isSniper && isAiming);
+        this.fpWeaponGroup.visible =
+          !(isSniper && isAiming) &&
+          !this.dead &&
+          !this.spectating &&
+          !this.isPropHuntHider() &&
+          !this.myPropDisguised &&
+          !this.isPropHuntSeekerWaiting();
         if (this.fpWeaponGroup.visible) {
           this.fpWeaponBob += dt * (moving ? (isSprinting ? 14 : 9) : 1.5);
           const bobAmp = moving && !isAiming ? (isSprinting ? 0.042 : 0.025) : 0.004;
@@ -7330,31 +7525,50 @@ export class GameEngine {
       const p = this.projectiles[i];
       p.life -= dt;
 
-      // Homing missile steering (O(1) lookup for static targets, 18,000 cars & 26,000 peds!)
-      if (p.kind === 'missile' && p.targetId !== undefined) {
+      // Homing missile steering (supports remote players/vehicles, police units, static targets & NPCs)
+      if (p.kind === 'missile' && (p.targetKind !== undefined || p.targetId !== undefined)) {
         let foundTgt = false;
-        if (p.targetId >= PED_ID_BASE) {
-          const pi = p.targetId - PED_ID_BASE;
-          if (pi >= 0 && pi < NPC_PED_COUNT && this.npcPedAlive[pi]) {
-            _v1.set(this.npcPedX[pi], this.npcPedY[pi] + 2.0, this.npcPedZ[pi]);
+        let isHighPriority = false;
+        if (p.targetKind === 'remote' && p.targetRemoteId) {
+          const rp = this.remotePlayers.find((r) => r.id === p.targetRemoteId && r.alive && !this.isFriendlyTarget(r));
+          if (rp) {
+            _v1.set(rp.x, rp.y + (rp.vehicleKind ? 1.8 : 2.0), rp.z);
             foundTgt = true;
+            isHighPriority = true;
           }
-        } else if (p.targetId >= CAR_ID_BASE) {
-          const ci = p.targetId - CAR_ID_BASE;
-          if (ci >= 0 && ci < NPC_CAR_COUNT && this.npcCarAlive[ci]) {
-            _v1.set(this.npcCarX[ci], this.npcCarY[ci] + 1.8, this.npcCarZ[ci]);
+        } else if (p.targetKind === 'police' && p.targetId !== undefined) {
+          const pu = this.policeUnits.find((u) => u.id === p.targetId);
+          if (pu) {
+            _v1.set(pu.pos.x, pu.pos.y + (pu.kind === 'car' || pu.kind === 'boat' ? 1.5 : 0), pu.pos.z);
             foundTgt = true;
+            isHighPriority = true;
           }
-        } else {
-          const stTgt = this.world.targets.find((t) => t.id === p.targetId && t.alive);
-          if (stTgt) {
-            _v1.copy(stTgt.position);
-            foundTgt = true;
+        } else if (p.targetId !== undefined) {
+          if (p.targetId >= PED_ID_BASE) {
+            const pi = p.targetId - PED_ID_BASE;
+            if (this.npcsEnabled && pi >= 0 && pi < NPC_PED_COUNT && this.npcPedAlive[pi]) {
+              _v1.set(this.npcPedX[pi], this.npcPedY[pi] + 2.0, this.npcPedZ[pi]);
+              foundTgt = true;
+            }
+          } else if (p.targetId >= CAR_ID_BASE) {
+            const ci = p.targetId - CAR_ID_BASE;
+            if (this.npcsEnabled && ci >= 0 && ci < NPC_CAR_COUNT && this.npcCarAlive[ci]) {
+              _v1.set(this.npcCarX[ci], this.npcCarY[ci] + 1.8, this.npcCarZ[ci]);
+              foundTgt = true;
+            }
+          } else {
+            const stTgt = this.world.targets.find((t) => t.id === p.targetId && t.alive);
+            if (stTgt) {
+              _v1.copy(stTgt.position);
+              foundTgt = true;
+            }
           }
         }
         if (foundTgt) {
-          const desired = _v1.sub(p.mesh.position).normalize().multiplyScalar(230);
-          p.vel.lerp(desired, Math.min(1, dt * 6));
+          const turnSpeed = isHighPriority ? 8.5 : 6;
+          const cruiseSpeed = isHighPriority ? Math.max(260, p.vel.length()) : 230;
+          const desired = _v1.sub(p.mesh.position).normalize().multiplyScalar(cruiseSpeed);
+          p.vel.lerp(desired, Math.min(1, dt * turnSpeed));
           _q1.setFromUnitVectors(_up, _v2.copy(p.vel).normalize());
           p.mesh.quaternion.copy(_q1);
         }
@@ -7513,7 +7727,7 @@ export class GameEngine {
           }
         }
       }
-      if (!p.enemy && !explode && p.life > 0) {
+      if (this.npcsEnabled && !p.enemy && !explode && p.life > 0) {
         const px = p.mesh.position.x;
         const py = p.mesh.position.y;
         const pz = p.mesh.position.z;
@@ -7536,7 +7750,7 @@ export class GameEngine {
           }
         }
       }
-      if (!p.enemy && !explode && p.life > 0) {
+      if (this.npcsEnabled && !p.enemy && !explode && p.life > 0) {
         const px = p.mesh.position.x;
         const py = p.mesh.position.y;
         const pz = p.mesh.position.z;
@@ -7823,7 +8037,12 @@ export class GameEngine {
     this.myTeamId = myTeamId;
     if (myRole) this.myRole = myRole;
     const isInfection = mode === 'infection';
-    const allowVeh = mode === 'solo' || mode === 'foa' || mode === 'last_man_standing' || isInfection;
+    const allowVeh =
+      mode === 'solo' ||
+      mode === 'foa' ||
+      mode === 'last_man_standing' ||
+      isInfection ||
+      (mode === 'prop_hunt' && this.myRole === 'hunter' && this.propHuntPhase === 'searching');
     const allowNpcs = !isInfection;
     if (allowVeh !== this.vehiclesEnabled) {
       this.vehiclesEnabled = allowVeh;
@@ -7833,8 +8052,22 @@ export class GameEngine {
       this.npcsEnabled = allowNpcs;
       this.applyNpcsVisibility();
     }
-    if (isInfection && this.myRole === 'infected' && (this.mode !== 'foot' || this.ridingWithId)) {
-      this.ejectFromVehicleToFoot();
+    if (!this.isWantedEnabled()) {
+      this.wantedStars = 0;
+      this.wantedKills = 0;
+      this.wantedDecayTimer = 0;
+      this.clearPoliceUnits();
+    }
+    if ((isInfection && this.myRole === 'infected') || this.isPropHuntHider() || this.isPropHuntSeekerWaiting()) {
+      if (this.mode !== 'foot' || this.ridingWithId) {
+        this.ejectFromVehicleToFoot();
+      }
+    }
+    if (this.isPropHuntHider()) {
+      this.fpWeaponGroup.visible = false;
+      if (this.currentWeaponMesh) this.currentWeaponMesh.visible = false;
+    } else if (this.currentWeaponMesh) {
+      this.currentWeaponMesh.visible = true;
     }
     if (!isInfection && this.infectionSkySprite) {
       this.infectionSkySprite.visible = false;
@@ -7849,6 +8082,11 @@ export class GameEngine {
   public deductScore(amount: number, reason?: string) {
     this.score = Math.max(0, this.score - amount);
     if (reason) this.setKillFeed(`${reason} (-$${amount.toLocaleString()})`);
+    this.pushHudSnapshot();
+  }
+
+  public resetScore() {
+    this.score = 0;
     this.pushHudSnapshot();
   }
 
@@ -7897,9 +8135,10 @@ export class GameEngine {
   }
 
   private isFriendlyTarget(rp: RemotePlayerView): boolean {
-    if (this.isTeammate(rp)) return true;
-    if (this.mpMode === 'infection' && rp.role === this.myRole) return true;
-    return false;
+    if (this.mpMode === 'infection') {
+      return rp.role === this.myRole;
+    }
+    return this.isTeammate(rp);
   }
 
   private getRemoteVehicleName(rp: RemotePlayerView): string {
@@ -8098,9 +8337,10 @@ export class GameEngine {
         const charIdx = Math.abs(rp.username.split('').reduce((a, c) => a + c.charCodeAt(0), 0)) % CHARACTERS.length;
         const charRig = buildCharacterModel(CHARACTERS[charIdx]);
         root.add(charRig.root);
-        const tagKey = `${rp.username}|${rp.hp}|${rp.role}|${mate}|${rp.wantedStars}|${rp.vehicleKind}`;
+        const showWanted = this.isWantedEnabled() && rp.wantedStars > 0;
+        const tagKey = `${rp.username}|${rp.hp}|${rp.role}|${mate}|${showWanted ? rp.wantedStars : 0}|${rp.vehicleKind}`;
         const tagSprite = this.makeNameTagSprite(
-          `${mate ? '[TEAM] ' : ''}${rp.username}${rp.wantedStars > 0 ? ` ★${rp.wantedStars}` : ''}`,
+          `${mate ? '[TEAM] ' : ''}${rp.username}${showWanted ? ` ★${rp.wantedStars}` : ''}`,
           rp.hp,
           tagColor
         );
@@ -8188,6 +8428,7 @@ export class GameEngine {
       entry.root.visible = rp.alive;
 
       const isProp = rp.role === 'prop';
+      const isPropDisguised = isProp && Boolean(rp.isDisguised);
       const inVehicle = Boolean(rp.vehicleKind && !rp.ridingWithId && !isProp);
 
       if (inVehicle && rp.vehicleKind) {
@@ -8207,12 +8448,12 @@ export class GameEngine {
         entry.teamMarker.position.set(0, rp.vehicleKind === 'aircraft' ? 4.2 : 4.5, 0);
       } else {
         if (entry.vehicleMesh) entry.vehicleMesh.visible = false;
-        entry.charRig.root.visible = !isProp && !rp.ridingWithId;
+        entry.charRig.root.visible = !isPropDisguised && !rp.ridingWithId;
         entry.tagSprite.position.set(0, 5.2, 0);
         entry.tagSprite.visible = !isProp && !rp.ridingWithId;
         entry.teamHighlight.scale.setScalar(1);
         entry.teamMarker.position.set(0, 7.6, 0);
-        if (isProp) {
+        if (isPropDisguised) {
           if (entry.propKind !== rp.propKind || !entry.propMesh) {
             if (entry.propMesh) entry.root.remove(entry.propMesh);
             entry.propMesh = this.buildPropDisguiseMesh(rp.propKind);
@@ -8226,11 +8467,12 @@ export class GameEngine {
       }
 
       const roleTag = isStunned ? `[STUN ${rp.stunSec}s] ` : isInfected ? '[INFECTED] ' : mate ? '[TEAM] ' : '';
-      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}|${mate}|${rp.wantedStars}|${rp.vehicleKind}|${rp.stunSec ?? 0}`;
+      const showWanted = this.isWantedEnabled() && rp.wantedStars > 0;
+      const nextTagKey = `${rp.username}|${Math.round(rp.hp)}|${rp.role}|${mate}|${showWanted ? rp.wantedStars : 0}|${rp.vehicleKind}|${rp.stunSec ?? 0}`;
       if (!isProp && nextTagKey !== entry.tagKey) {
         entry.tagKey = nextTagKey;
         const nextSprite = this.makeNameTagSprite(
-          `${roleTag}${rp.username}${rp.wantedStars > 0 ? ` ★${rp.wantedStars}` : ''}`,
+          `${roleTag}${rp.username}${showWanted ? ` ★${rp.wantedStars}` : ''}`,
           Math.round(rp.hp),
           tagColor
         );
@@ -8406,8 +8648,14 @@ export class GameEngine {
       }
     }
 
-    // Own local Prop Hunt disguise when playing as a Prop
-    const showLocalProp = this.myRole === 'prop' && this.myPropDisguise !== null && this.mode === 'foot' && !this.dead;
+    // Own local Prop Hunt disguise when playing as a disguised Hider (completely hidden inside the prop!)
+    const showLocalProp =
+      this.myRole === 'prop' &&
+      this.myPropDisguised &&
+      this.myPropDisguise !== null &&
+      this.mode === 'foot' &&
+      !this.dead &&
+      !this.spectating;
     if (showLocalProp && this.myPropDisguise) {
       if (this.localPropKind !== this.myPropDisguise || !this.localPropMesh) {
         if (this.localPropMesh) this.scene.remove(this.localPropMesh);
@@ -8415,13 +8663,15 @@ export class GameEngine {
         this.localPropKind = this.myPropDisguise;
         this.scene.add(this.localPropMesh);
       }
-      this.localPropMesh.visible = true;
+      // In 3rd person show the solid prop covering the player; in 1st person hide inner mesh so it doesn't block the camera
+      this.localPropMesh.visible = !this.firstPerson;
       this.localPropMesh.position.copy(this.playerPos);
       this.localPropMesh.rotation.y = this.playerYaw;
       this.playerRig.root.visible = false;
+      this.fpWeaponGroup.visible = false;
     } else if (this.localPropMesh && this.localPropMesh.visible) {
       this.localPropMesh.visible = false;
-      this.playerRig.root.visible = this.mode === 'foot' && !this.firstPerson && !this.dead;
+      this.playerRig.root.visible = this.mode === 'foot' && !this.firstPerson && !this.dead && !this.spectating;
     }
 
     // Battle Royale storm cylinder

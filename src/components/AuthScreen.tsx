@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
 import { Lock, LogIn, User, UserPlus } from 'lucide-react';
 import { AuthUser } from '../game/types';
+import {
+  USERNAME_RE,
+  isSupabaseConfigured,
+  signInWithUsername,
+  signUpWithUsername,
+} from '../lib/supabase';
 
 interface AuthScreenProps {
   onAuthenticated: (user: AuthUser) => void;
@@ -10,35 +16,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState<'signin' | 'signup' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    isSupabaseConfigured
+      ? null
+      : 'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY.'
+  );
 
   const submit = async (action: 'signin' | 'signup') => {
     const trimmed = username.trim();
-    if (trimmed.length < 3 || trimmed.length > 20) {
+    if (!USERNAME_RE.test(trimmed)) {
       setError('Username must be 3–20 characters (letters, numbers, _ or -).');
       return;
     }
-    if (password.length < 4) {
-      setError('Password must be at least 4 characters.');
+    if (action === 'signup' && (password.length < 6 || password.length > 64)) {
+      setError('Password must be 6–64 characters.');
+      return;
+    }
+    if (action === 'signin' && password.length === 0) {
+      setError('Enter your password.');
       return;
     }
 
     setBusy(action);
     setError(null);
     try {
-      const res = await fetch(`/api/auth/${action}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: trimmed, password }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(typeof data.error === 'string' ? data.error : 'Authentication failed.');
+      const result =
+        action === 'signup'
+          ? await signUpWithUsername(trimmed, password)
+          : await signInWithUsername(trimmed, password);
+      if (!result.ok) {
+        setError(result.error);
         return;
       }
-      onAuthenticated({ username: data.username, token: data.token });
+      onAuthenticated(result.user);
     } catch {
-      setError('Could not reach the game server. Please try again.');
+      setError('Could not reach authentication service. Please try again.');
     } finally {
       setBusy(null);
     }
@@ -96,7 +108,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter password"
+                placeholder="Password (min. 6 chars for sign up)"
                 maxLength={64}
                 className="w-full rounded-lg border border-white/15 bg-white/5 pl-10 pr-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
               />

@@ -16,6 +16,7 @@ import {
   ZoneId,
 } from './game/types';
 import { UTILITIES } from './game/data';
+import { getSupabaseClient, signOutSupabase } from './lib/supabase';
 
 const INITIAL_HUD: HudSnapshot = {
   started: false,
@@ -92,6 +93,8 @@ const INITIAL_MP: MultiplayerSnapshot = {
   stormRadius: 9000,
   myRole: 'fighter',
   myPropKind: 'crate',
+  myPropDisguised: false,
+  propHuntPhase: 'hiding',
   myId: null,
   myTeam: null,
   pendingInvite: null,
@@ -111,13 +114,43 @@ export default function App() {
   const myIdRef = useRef<string | null>(null);
   const inMatchRef = useRef(false);
   const mpModeRef = useRef<MultiplayerMode>('foa');
-  const lastJoinRef = useRef<{ mode: MultiplayerMode; roomId: string } | null>(null);
+  const lastJoinRef = useRef<{ userId: string; mode: MultiplayerMode; roomId: string } | null>(null);
   const intentionalCloseRef = useRef(false);
 
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  const authUserId = authUser?.id ?? null;
+  const authUsername = authUser?.username ?? null;
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [mpOpen, setMpOpen] = useState(false);
   const [mp, setMp] = useState<MultiplayerSnapshot>(INITIAL_MP);
+
+  useEffect(() => {
+    authTokenRef.current = authUser?.token ?? null;
+  }, [authUser?.token]);
+
+  // Keep in-memory Supabase access token fresh without reconnecting the multiplayer socket
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+        authTokenRef.current = session.access_token;
+        setAuthUser((prev) => (prev ? { ...prev, token: session.access_token } : prev));
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'token_refresh', token: session.access_token }));
+        }
+      } else if (event === 'SIGNED_OUT') {
+        lastJoinRef.current = null;
+        authTokenRef.current = null;
+        setAuthUser(null);
+      }
+    });
+    return () => {
+      data.subscription.unsubscribe();
+    };
+  }, []);
 
   const clearEngineMultiplayer = useCallback(() => {
     engineRef.current?.setWeaponLock(null);
@@ -168,15 +201,16 @@ export default function App() {
     };
   }, []);
 
-  // Open authenticated WebSocket when signed in (token kept in React memory only)
+  // Open authenticated WebSocket when signed in (Supabase access token kept in React memory only)
   useEffect(() => {
-    if (!authUser) {
+    if (!authUserId || !authUsername || !authTokenRef.current) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
       myIdRef.current = null;
       inMatchRef.current = false;
+      lastJoinRef.current = null;
       setMp(INITIAL_MP);
       clearEngineMultiplayer();
       return;
@@ -196,7 +230,10 @@ export default function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
-        ws.send(JSON.stringify({ type: 'auth', token: authUser.token }));
+        const token = authTokenRef.current;
+        if (token) {
+          ws.send(JSON.stringify({ type: 'auth', token }));
+        }
       };
 
       ws.onmessage = (event) => {
@@ -210,11 +247,24 @@ export default function App() {
         if (type === 'keepalive' || type === 'heartbeat_ack') {
           return;
         }
+        if (type === 'auth_error') {
+          engineRef.current?.showNotice(String(msg.error || 'Session expired. Please sign in again.'));
+          intentionalCloseRef.current = true;
+          lastJoinRef.current = null;
+          void signOutSupabase();
+          setMpOpen(false);
+          setAuthUser(null);
+          return;
+        }
         if (type === 'authed') {
           setMp((prev) => ({ ...prev, connected: true }));
-          // If we reconnected after a proxy blip while AFK, seamlessly rejoin the same room!
+          // If we reconnected after a proxy blip while AFK, seamlessly rejoin only this same account's last room
           if (lastJoinRef.current && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'join', mode: lastJoinRef.current.mode, roomId: lastJoinRef.current.roomId }));
+            if (lastJoinRef.current.userId === authUserId) {
+              ws.send(JSON.stringify({ type: 'join', mode: lastJoinRef.current.mode, roomId: lastJoinRef.current.roomId }));
+            } else {
+              lastJoinRef.current = null;
+            }
           }
         } else if (type === 'counts') {
           const counts = msg.counts && typeof msg.counts === 'object' ? (msg.counts as Record<string, number>) : {};
@@ -296,10 +346,19 @@ export default function App() {
           const mode = String(msg.mode || 'foa') as MultiplayerMode;
           const roomId = String(msg.roomId || (mode === 'foa' ? 'freeway' : 'lobby'));
           const status = (msg.status as 'lobby' | 'active' | 'ended') || (mode === 'foa' ? 'active' : 'lobby');
+          const prevJoin = lastJoinRef.current;
+          const isSameReconnect =
+            prevJoin !== null &&
+            prevJoin.userId === authUserId &&
+            prevJoin.mode === mode &&
+            prevJoin.roomId === roomId;
           myIdRef.current = id;
           inMatchRef.current = true;
           mpModeRef.current = mode;
-          lastJoinRef.current = { mode, roomId };
+          lastJoinRef.current = { userId: authUserId, mode, roomId };
+          if (!isSameReconnect) {
+            engineRef.current?.resetScore();
+          }
           const joinedRole = (msg.role as 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') || 'fighter';
           engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
           engineRef.current?.setMultiplayerContext(mode, null, joinedRole);
@@ -323,10 +382,15 @@ export default function App() {
         } else if (type === 'match_started') {
           const mode = String(msg.mode || 'foa') as MultiplayerMode;
           const startedRole = (msg.role as 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') || 'fighter';
+          const propHuntPhase = (msg.propHuntPhase as 'hiding' | 'searching') || 'hiding';
+          const isDisguised = Boolean(msg.isDisguised);
           mpModeRef.current = mode;
           engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
+          engineRef.current?.setPropHuntState(propHuntPhase, isDisguised);
           engineRef.current?.setMultiplayerContext(mode, null, startedRole);
-          if (typeof msg.spawnX === 'number' && typeof msg.spawnZ === 'number') {
+          if (msg.inHoldingLobby) {
+            engineRef.current?.enterLobby(mode);
+          } else if (typeof msg.spawnX === 'number' && typeof msg.spawnZ === 'number') {
             engineRef.current?.spawnAt(msg.spawnX, msg.spawnZ, typeof msg.spawnZone === 'string' ? (msg.spawnZone as ZoneId) : undefined);
           } else {
             engineRef.current?.exitLobby('freeway');
@@ -338,6 +402,12 @@ export default function App() {
                 ? '☠ YOU ARE THE INFECTED! Hunt survivors (only the ocean can kill you)!'
                 : '🛡 SURVIVOR: Survive 5:00! Vehicles enabled · Shoot infected to stun 10s!'
             );
+          } else if (mode === 'prop_hunt') {
+            engineRef.current?.showNotice(
+              startedRole === 'hunter'
+                ? 'You are the SEEKER! Hiders have 2:00 to hide before you are released.'
+                : 'You are a HIDER (Human)! Press H to choose a prop · Utilities ready · 2:00 to hide!'
+            );
           }
           setMp((prev) => ({
             ...prev,
@@ -345,6 +415,36 @@ export default function App() {
             status: 'active',
             myRole: startedRole,
             myPropKind: (msg.propKind as PropDisguiseKind) || prev.myPropKind,
+            myPropDisguised: isDisguised,
+            propHuntPhase,
+          }));
+        } else if (type === 'prop_hunt_seek_start') {
+          engineRef.current?.setPropHuntState('searching', false);
+          if (typeof msg.spawnX === 'number' && typeof msg.spawnZ === 'number') {
+            engineRef.current?.spawnAt(msg.spawnX, msg.spawnZ, typeof msg.spawnZone === 'string' ? (msg.spawnZone as ZoneId) : undefined);
+          }
+          engineRef.current?.showNotice('SEEKER RELEASED! 5:00 to find all hiders!');
+          setMp((prev) => ({
+            ...prev,
+            propHuntPhase: 'searching',
+          }));
+        } else if (type === 'lobby_return') {
+          const mode = String(msg.mode || 'battle_royale') as MultiplayerMode;
+          const returnedRole = (msg.role as 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') || 'fighter';
+          mpModeRef.current = mode;
+          engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
+          engineRef.current?.setPropHuntState('hiding', false);
+          engineRef.current?.setMultiplayerContext(mode, null, returnedRole);
+          engineRef.current?.enterLobby(mode);
+          setMp((prev) => ({
+            ...prev,
+            mode,
+            status: 'lobby',
+            winner: null,
+            myRole: returnedRole,
+            myPropKind: (msg.propKind as PropDisguiseKind) || prev.myPropKind,
+            myPropDisguised: false,
+            propHuntPhase: 'hiding',
           }));
         } else if (type === 'left') {
           myIdRef.current = null;
@@ -378,6 +478,8 @@ export default function App() {
           const stormRadius = Number(msg.stormRadius || 9000);
           const myRole = me?.role ?? 'fighter';
           const myPropKind = me?.propKind ?? 'crate';
+          const myPropDisguised = Boolean(me?.isDisguised);
+          const propHuntPhase = (msg.propHuntPhase as 'hiding' | 'searching') || 'hiding';
           const myTeam = me?.teamId ? teams.find((t) => t.id === me.teamId) ?? null : null;
           const ridingId = engineRef.current?.getRidingWithId() ?? null;
           const driver = ridingId ? players.find((p) => p.id === ridingId) : null;
@@ -401,6 +503,8 @@ export default function App() {
             stormRadius,
             myRole,
             myPropKind,
+            myPropDisguised,
+            propHuntPhase,
             infectedCount,
             survivorCount,
             myTeam,
@@ -413,6 +517,9 @@ export default function App() {
 
           const others = players.filter((p) => p.id !== myIdRef.current);
           engineRef.current?.setWeaponLock(mode === 'sniper_wars' ? 6 : null);
+          if (mode === 'prop_hunt') {
+            engineRef.current?.setPropHuntState(propHuntPhase, myPropDisguised);
+          }
           engineRef.current?.setMultiplayerContext(mode, myTeam?.id ?? null, myRole);
           if (mode === 'infection') {
             engineRef.current?.setInfectionStats(infectedCount, survivorCount, roundTimer);
@@ -421,7 +528,7 @@ export default function App() {
             others,
             { active: mode === 'battle_royale' && status === 'active', x: stormX, z: stormZ, radius: stormRadius },
             myRole,
-            myRole === 'prop' ? myPropKind : null
+            myRole === 'prop' && myPropDisguised ? myPropKind : null
           );
         } else if (type === 'damaged') {
           const amount = Number(msg.amount || 0);
@@ -486,16 +593,19 @@ export default function App() {
       window.clearInterval(heartbeatTimer);
       if (activeWs) activeWs.close();
     };
-  }, [authUser, clearEngineMultiplayer]);
+  }, [authUserId, authUsername, clearEngineMultiplayer]);
 
   const handleSignOut = async () => {
-    const token = authUser?.token;
+    lastJoinRef.current = null;
+    const token = authTokenRef.current;
     if (token) {
       await fetch('/api/auth/signout', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
     }
+    await signOutSupabase();
+    authTokenRef.current = null;
     setMpOpen(false);
     setAuthUser(null);
   };
@@ -527,7 +637,7 @@ export default function App() {
     }
   };
 
-  const handleSelectProp = (propKind: PropDisguiseKind) => {
+  const handleSelectProp = (propKind: PropDisguiseKind | 'human') => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'prop_change', propKind }));
@@ -639,6 +749,8 @@ export default function App() {
             onTeleportToTeammate={handleTeleportToTeammate}
             onDismissAttackAlert={handleDismissAttackAlert}
             onCycleSpectate={() => engineRef.current?.cycleSpectateTarget()}
+            onSelectProp={handleSelectProp}
+            onPropMenuToggle={(open) => engineRef.current?.setPropMenuOpen(open)}
           />
           {mpOpen && hud.started && !hud.inLobby && (
             <MultiplayerPanel
