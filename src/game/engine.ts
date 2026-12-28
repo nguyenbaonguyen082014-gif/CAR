@@ -1762,11 +1762,24 @@ export class GameEngine {
       if (this.mode === 'foot') {
         this.camPitch = THREE.MathUtils.clamp(this.camPitch, -1.25, 1.25);
         this.playerYaw = Math.atan2(-Math.sin(this.camYaw), -Math.cos(this.camYaw));
+        this.setHiddenFpVehicle(this.ridingWithId ? this.remoteEntries.get(this.ridingWithId)?.vehicleMesh ?? null : null);
       } else {
         this.camPitch = 0.04;
+        const activeVehRoot =
+          this.mode === 'car' && this.activeCarIndex >= 0
+            ? this.carRigs[this.activeCarIndex].root
+            : this.mode === 'bike' && this.activeBikeIndex >= 0
+            ? this.bikeRigs[this.activeBikeIndex].root
+            : this.mode === 'boat' && this.activeBoatIndex >= 0
+            ? this.boatRigs[this.activeBoatIndex].root
+            : this.mode === 'aircraft' && this.activeAircraftIndex >= 0
+            ? this.aircraftRigs[this.activeAircraftIndex].root
+            : null;
+        this.setHiddenFpVehicle(activeVehRoot);
       }
       this.setKillFeed('1st Person View');
     } else {
+      this.setHiddenFpVehicle(null);
       this.camPitch = THREE.MathUtils.clamp(this.camPitch, -0.58, 0.95);
       this.setKillFeed('3rd Person View');
     }
@@ -7309,8 +7322,7 @@ export class GameEngine {
         this.playerRig.root.visible = false;
         this.playerYaw = Math.atan2(-Math.sin(this.camYaw), -Math.cos(this.camYaw));
 
-        const hideRidingVeh = Boolean(this.ridingWithId && (isAiming || isSniper));
-        const ridingVehMesh = hideRidingVeh && this.ridingWithId ? this.remoteEntries.get(this.ridingWithId)?.vehicleMesh ?? null : null;
+        const ridingVehMesh = this.ridingWithId ? this.remoteEntries.get(this.ridingWithId)?.vehicleMesh ?? null : null;
         this.setHiddenFpVehicle(ridingVehMesh);
 
         const eye = _camTarget.set(
@@ -7363,7 +7375,7 @@ export class GameEngine {
       } else if (this.mode === 'car' && this.activeCarIndex >= 0) {
         const st = this.carStates[this.activeCarIndex];
         const isSniper = this.activeWeaponSlot === 6;
-        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.carRigs[this.activeCarIndex].root : null);
+        this.setHiddenFpVehicle(this.carRigs[this.activeCarIndex].root);
         this.fpWeaponGroup.visible = false;
         if (this.manualLookTimer <= 0) {
           this.camPitch = THREE.MathUtils.damp(this.camPitch, 0.04, 6, dt);
@@ -7385,7 +7397,7 @@ export class GameEngine {
       } else if (this.mode === 'bike' && this.activeBikeIndex >= 0) {
         const st = this.bikeStates[this.activeBikeIndex];
         const isSniper = this.activeWeaponSlot === 6;
-        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.bikeRigs[this.activeBikeIndex].root : null);
+        this.setHiddenFpVehicle(this.bikeRigs[this.activeBikeIndex].root);
         this.fpWeaponGroup.visible = false;
         if (this.manualLookTimer <= 0) {
           this.camPitch = THREE.MathUtils.damp(this.camPitch, 0.03, 6, dt);
@@ -7405,7 +7417,7 @@ export class GameEngine {
       } else if (this.mode === 'boat' && this.activeBoatIndex >= 0) {
         const st = this.boatStates[this.activeBoatIndex];
         const isSniper = this.activeWeaponSlot === 6;
-        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.boatRigs[this.activeBoatIndex].root : null);
+        this.setHiddenFpVehicle(this.boatRigs[this.activeBoatIndex].root);
         this.fpWeaponGroup.visible = false;
         if (this.manualLookTimer <= 0) {
           this.camPitch = THREE.MathUtils.damp(this.camPitch, 0.04, 6, dt);
@@ -7425,7 +7437,7 @@ export class GameEngine {
       } else if (this.activeAircraftIndex >= 0) {
         const st = this.aircraftStates[this.activeAircraftIndex];
         const isSniper = this.activeWeaponSlot === 6;
-        this.setHiddenFpVehicle(this.rightMouseDown || isSniper ? this.aircraftRigs[this.activeAircraftIndex].root : null);
+        this.setHiddenFpVehicle(this.aircraftRigs[this.activeAircraftIndex].root);
         this.fpWeaponGroup.visible = false;
         const euler = new THREE.Euler(st.pitch, st.yaw, st.roll, 'YXZ');
         const offset = _v2.set(0, 3.72, 2.55).applyEuler(euler);
