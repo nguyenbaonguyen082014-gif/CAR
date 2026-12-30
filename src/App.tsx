@@ -4,12 +4,14 @@ import { GameHud } from './components/GameHud';
 import { MultiplayerPanel } from './components/MultiplayerPanel';
 import { GameEngine } from './game/engine';
 import {
+  AmusementRideId,
   AuthUser,
   HudSnapshot,
   MultiplayerMode,
   MultiplayerSnapshot,
   PropDisguiseKind,
   RemotePlayerView,
+  RideSyncMap,
   TeamInfo,
   TeamInvite,
   TeammateAttackAlert,
@@ -155,6 +157,7 @@ export default function App() {
   const clearEngineMultiplayer = useCallback(() => {
     engineRef.current?.setWeaponLock(null);
     engineRef.current?.setMultiplayerContext('solo', null);
+    engineRef.current?.syncMultiplayerRides(null, Date.now(), null);
     engineRef.current?.setRemotePlayers(
       [],
       { active: false, x: 0, z: 0, radius: 9000 },
@@ -192,6 +195,16 @@ export default function App() {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current) {
         ws.send(JSON.stringify({ type: 'died', cause }));
+      }
+    });
+    engine.setOnRideAction((action, rideId) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && inMatchRef.current) {
+        if (action === 'board' && rideId) {
+          ws.send(JSON.stringify({ type: 'ride_board', rideId }));
+        } else if (action === 'leave') {
+          ws.send(JSON.stringify({ type: 'ride_leave' }));
+        }
       }
     });
     engineRef.current = engine;
@@ -530,6 +543,16 @@ export default function App() {
             myRole,
             myRole === 'prop' && myPropDisguised ? myPropKind : null
           );
+          if (msg.rides && typeof msg.rides === 'object') {
+            engineRef.current?.syncMultiplayerRides(
+              msg.rides as RideSyncMap,
+              Number(msg.serverTime || Date.now()),
+              myIdRef.current
+            );
+          }
+        } else if (type === 'ride_finished') {
+          const rideId = String(msg.rideId || '') as AmusementRideId;
+          if (rideId) engineRef.current?.finishActiveRideFromServer(rideId);
         } else if (type === 'damaged') {
           const amount = Number(msg.amount || 0);
           const cause = String(msg.cause || 'Multiplayer Hit');

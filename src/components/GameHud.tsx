@@ -26,7 +26,7 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
-import { AIRCRAFT, BOATS, CARS, CHARACTERS, LOBBY_ROOMS, MOTORBIKES, UTILITIES, WEAPONS, ZONES } from '../game/data';
+import { AIRCRAFT, AMUSEMENT_CENTER, AMUSEMENT_RADIUS, AMUSEMENT_UX, AMUSEMENT_UZ, BOATS, CARS, CHARACTERS, LOBBY_ROOMS, MOTORBIKES, UTILITIES, WEAPONS, ZONES } from '../game/data';
 import { DrawerTab, HudSnapshot, MultiplayerMode, MultiplayerSnapshot, PropDisguiseKind, ZoneId } from '../game/types';
 
 interface GameHudProps {
@@ -974,6 +974,23 @@ export const GameHud: React.FC<GameHudProps> = ({
                         fill="#312e81"
                         stroke="rgba(34,211,238,0.6)"
                         strokeWidth="0.6"
+                      />
+                      {/* Amusement Park Mini Island & Speedway Bridge (opposite Cyber Island) */}
+                      <line
+                        x1={toMapX(AMUSEMENT_CENTER[0] + AMUSEMENT_UX * (AMUSEMENT_RADIUS - 20))}
+                        y1={toMapY(AMUSEMENT_CENTER[1] + AMUSEMENT_UZ * (AMUSEMENT_RADIUS - 20))}
+                        x2={toMapX(AMUSEMENT_UX * 6000)}
+                        y2={toMapY(AMUSEMENT_UZ * 6000)}
+                        stroke="#f43f5e"
+                        strokeWidth={Math.max(1.2, 34 * scale)}
+                      />
+                      <circle
+                        cx={toMapX(AMUSEMENT_CENTER[0])}
+                        cy={toMapY(AMUSEMENT_CENTER[1])}
+                        r={Math.max(2.4, AMUSEMENT_RADIUS * scale)}
+                        fill="#be123c"
+                        stroke="#fde047"
+                        strokeWidth="0.7"
                       />
                       {/* Freeway Hub Island (Center) */}
                       <circle

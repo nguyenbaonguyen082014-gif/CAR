@@ -19,6 +19,13 @@ export const TAXIWAY_SIDE_WIDTH = 42; // 3/4 of original 56
 export const DESERT_ROAD_WIDTH = 34.5; // 3/4 of original 46
 export const MPH_TO_WORLD_SPEED = 0.44704; // Exact real-world proportionality: 1 mph = 0.44704 m/s (1 unit = 1m)
 export const DESERT_VILLAGE_CENTER: [number, number] = [-5120, 360];
+export const AMUSEMENT_CENTER: [number, number] = [3900, 3800];
+export const AMUSEMENT_RADIUS = 490;
+// Unit vector from world origin through Amusement Park center toward the ring speedway (r = 6000)
+const _AMUS_LEN = Math.hypot(AMUSEMENT_CENTER[0], AMUSEMENT_CENTER[1]);
+export const AMUSEMENT_UX = AMUSEMENT_CENTER[0] / _AMUS_LEN;
+export const AMUSEMENT_UZ = AMUSEMENT_CENTER[1] / _AMUS_LEN;
+export const AMUSEMENT_BRIDGE_WIDTH = 34;
 
 export interface LobbyRoomDef {
   id: 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt' | 'infection';
@@ -174,6 +181,14 @@ export const ZONES: ZoneDef[] = [
     spawn: [6800, 0, 5600],
     yaw: 0,
     accent: '#A855F7',
+  },
+  {
+    id: 'amusement',
+    name: 'Apex Funland',
+    subtitle: 'Ferris Wheel · 3 Coasters · Sky Drop Tower',
+    spawn: [3900 + AMUSEMENT_UX * 275, 0, 3800 + AMUSEMENT_UZ * 275],
+    yaw: Math.atan2(-AMUSEMENT_UX, -AMUSEMENT_UZ),
+    accent: '#F43F5E',
   },
 ];
 

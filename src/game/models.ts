@@ -327,6 +327,8 @@ export function buildCharacterModel(def: CharacterDef): CharacterRig {
   root.add(shieldMesh);
 
   body.scale.set(1, hScale, 1);
+  // Match instanced NPC pedestrian height (~3.86 world units)
+  root.scale.setScalar(1.44);
 
   return {
     root,

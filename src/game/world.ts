@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import {
   AIRCRAFT,
+  AMUSEMENT_BRIDGE_WIDTH,
+  AMUSEMENT_CENTER,
+  AMUSEMENT_RADIUS,
+  AMUSEMENT_UX,
+  AMUSEMENT_UZ,
   CITY_AVENUE_WIDTH,
   DESERT_ROAD_WIDTH,
   DESERT_VILLAGE_CENTER,
@@ -10,6 +15,7 @@ import {
   WATER_LEVEL,
   WORLD_RING_RADIUS,
 } from './data';
+import { AmusementParkHandle, buildAmusementPark } from './amusementPark';
 import { ProceduralTextures } from './textures';
 import { ZoneId } from './types';
 
@@ -65,6 +71,7 @@ export interface WorldHandles {
   aircraftSpawns: Array<{ x: number; y: number; z: number; yaw: number; defIndex: number }>;
   skyMesh: THREE.Mesh;
   oceanMesh: THREE.Mesh;
+  amusementPark: AmusementParkHandle;
 }
 
 function makeGantrySign(text: string, sub: string, colorHex: string): THREE.CanvasTexture {
@@ -2747,6 +2754,29 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     obstacles.push({ minX: x + 8.7, maxX: x + 11.3, minZ: z - 1.6, maxZ: z + 1.6, minY: 0, topY: 20 });
   });
 
+  // =========================================================================
+  // 10. AMUSEMENT PARK MINI ISLAND (opposite Cyber Island, next to speedway)
+  // =========================================================================
+  const amusementPark = buildAmusementPark(tex, obstacles);
+  root.add(amusementPark.group);
+
+  // Helper: check if (x, z) lies on the Amusement Park mini island or its bridge to the speedway
+  const [amusCx, amusCz] = AMUSEMENT_CENTER;
+  const amusCenterDist = Math.hypot(amusCx, amusCz);
+  const isOnAmusementArea = (x: number, z: number): boolean => {
+    const dx = x - amusCx;
+    const dz = z - amusCz;
+    if (dx * dx + dz * dz <= (AMUSEMENT_RADIUS + 4) * (AMUSEMENT_RADIUS + 4)) return true;
+    // Connecting bridge corridor from island rim straight to speedway (ring highway r = 6000)
+    const proj = dx * AMUSEMENT_UX + dz * AMUSEMENT_UZ;
+    const perp = Math.abs(dx * AMUSEMENT_UZ - dz * AMUSEMENT_UX);
+    const bridgeMax = WORLD_RING_RADIUS - amusCenterDist + 20;
+    if (proj >= AMUSEMENT_RADIUS - 40 && proj <= bridgeMax && perp <= AMUSEMENT_BRIDGE_WIDTH / 2 + 1.5) {
+      return true;
+    }
+    return false;
+  };
+
   // Solid raised island land check (EXCLUDES elevated bridges so boats can glide freely underneath!)
   const isIslandLandAt = (x: number, z: number): boolean => {
     // Central hub island
@@ -2764,6 +2794,8 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     if (x >= 4680 && x <= 8920 && z >= -8920 && z <= -4680) return true; // Volcano
     if (x >= -8920 && x <= -4680 && z >= 4680 && z <= 8920) return true; // Jungle
     if (x >= 4680 && x <= 8920 && z >= 4680 && z <= 8920) return true; // Cyber
+    // Amusement Park Mini Island & Speedway Bridge
+    if (isOnAmusementArea(x, z)) return true;
     return false;
   };
 
@@ -2819,10 +2851,14 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
         y = Math.max(y, THREE.MathUtils.clamp(t, 0, 1) * r.height);
       }
     }
+    if (isOnAmusementArea(x, z)) {
+      y = Math.max(y, amusementPark.getSurfaceHeightAt(x, z));
+    }
     return y;
   };
 
   const getZoneAt = (x: number, z: number): ZoneId => {
+    if (isOnAmusementArea(x, z)) return 'amusement';
     if (x < -4400 && z < -4400) return 'glacier';
     if (x > 4400 && z < -4400) return 'volcano';
     if (x < -4400 && z > 4400) return 'jungle';
@@ -2848,5 +2884,6 @@ export function buildWorld(tex: ProceduralTextures): WorldHandles {
     aircraftSpawns,
     skyMesh,
     oceanMesh,
+    amusementPark,
   };
 }

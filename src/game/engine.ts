@@ -35,7 +35,8 @@ import {
   buildWeaponViewModel,
 } from './models';
 import { createProceduralTextures, ProceduralTextures } from './textures';
-import { CharacterDef, HudSnapshot, MultiplayerMode, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, ZoneId } from './types';
+import { CharacterDef, HudSnapshot, MultiplayerMode, PlayMode, PoliceUnitKind, PropDisguiseKind, RemotePlayerView, RideSyncMap, ZoneId } from './types';
+import { AmusementRideId } from './amusementPark';
 import { AIRPORT_RUNWAY_ZS, CITY_WATER_FEATURES, ObstacleBox, TargetEntity, WorldHandles, buildWorld } from './world';
 
 const VEHICLE_GRAVITY = 9.81; // Real Earth gravity (1 unit = 1m)
@@ -121,13 +122,13 @@ interface BeamEffect {
   maxLife: number;
 }
 
-// Instanced traffic halved to 2,250: half on City/Airport roads, half strictly on the Ring circle highway
-const NPC_CAR_COUNT = 2250;
-const NPC_CAR_CITY_COUNT = 788;
-const NPC_CAR_AIRPORT_COUNT = 337;
-const NPC_PED_COUNT = 13000;
-const NPC_PED_CITY_COUNT = 9075;
-const NPC_PED_DESERT_COUNT = 25;
+// Instanced traffic halved to 1,125: half on City/Airport roads, half strictly on the Ring circle highway
+const NPC_CAR_COUNT = 1125;
+const NPC_CAR_CITY_COUNT = 394;
+const NPC_CAR_AIRPORT_COUNT = 169;
+const NPC_PED_COUNT = 6500;
+const NPC_PED_CITY_COUNT = 4538;
+const NPC_PED_DESERT_COUNT = 12;
 const CAR_ID_BASE = 100000;
 const PED_ID_BASE = 200000;
 const NPC_CAR_RADIUS = 5.6; // 2x original 2.8
@@ -346,6 +347,10 @@ export class GameEngine {
 
   private npcPedTorsoInst!: THREE.InstancedMesh;
   private npcPedHeadInst!: THREE.InstancedMesh;
+  private npcPedLeftArmInst!: THREE.InstancedMesh;
+  private npcPedRightArmInst!: THREE.InstancedMesh;
+  private npcPedLeftLegInst!: THREE.InstancedMesh;
+  private npcPedRightLegInst!: THREE.InstancedMesh;
   private npcPedX = new Float32Array(NPC_PED_COUNT);
   private npcPedY = new Float32Array(NPC_PED_COUNT);
   private npcPedZ = new Float32Array(NPC_PED_COUNT);
@@ -451,6 +456,8 @@ export class GameEngine {
       targetVehiclePitch: number;
       targetVehicleYaw: number;
       targetVehicleRoll: number;
+      rideId: AmusementRideId | null;
+      wasOnRide: boolean;
       color: string;
     }
   >();
@@ -458,6 +465,9 @@ export class GameEngine {
   private onRemoteRam: ((targetId: string, damage: number, impulseX: number, impulseZ: number, kind: 'vehicle' | 'runover') => void) | null = null;
   private onPunchInvite: ((targetId: string) => void) | null = null;
   private onLocalDeath: ((cause: string) => void) | null = null;
+  private onRideAction: ((action: 'board' | 'leave', rideId?: AmusementRideId) => void) | null = null;
+  private serverRidesSynced = false;
+  private rideBoardGraceUntil = 0;
   private mpMode: string = 'solo';
   private myTeamId: string | null = null;
   private ridingWithId: string | null = null;
@@ -497,6 +507,11 @@ export class GameEngine {
   private lastPointerY = 0;
   private hasLastPointer = false;
   private nearbyInteractPrompt: string | null = null;
+  private activeRideId: AmusementRideId | null = null;
+  private rideSeatPos = new THREE.Vector3();
+  private rideSeatQuat = new THREE.Quaternion();
+  private rideEyeOffset = new THREE.Vector3(0, 3.0, 0);
+  private rideEulerTmp = new THREE.Euler(0, 0, 0, 'YXZ');
 
   // Bound event listeners
   private onResizeBound: () => void;
@@ -882,6 +897,7 @@ export class GameEngine {
     this.activeBoatIndex = -1;
     this.activeAircraftIndex = -1;
     this.ridingWithId = null;
+    this.clearActiveRide(false);
     this.inWater = false;
     this.sinking = false;
     this.mouseDown = false;
@@ -902,7 +918,7 @@ export class GameEngine {
     this.camPitch = 0.14;
     this.manualLookTimer = 0;
     this.camSmoothPos.set(this.playerPos.x, this.playerPos.y + 6.8, this.playerPos.z + 12);
-    this.camSmoothLook.set(this.playerPos.x, this.playerPos.y + 2.2, this.playerPos.z);
+    this.camSmoothLook.set(this.playerPos.x, this.playerPos.y + 3.0, this.playerPos.z);
     this.sound.unlock();
     this.sound.playTeleport();
     this.setKillFeed(`Entered ${room.name}`);
@@ -1336,6 +1352,7 @@ export class GameEngine {
       }
       this.sound.updateEngine(false, 0, false);
       this.ridingWithId = null;
+      this.clearActiveRide(false);
       this.fpWeaponGroup.visible = false;
 
       // Non-FFA gamemodes put eliminated players straight into flying ghost spectator mode
@@ -1537,6 +1554,10 @@ export class GameEngine {
     if (this.npcCarCabinInst) this.npcCarCabinInst.visible = showNpcs && this.vehiclesEnabled;
     if (this.npcPedTorsoInst) this.npcPedTorsoInst.visible = showNpcs;
     if (this.npcPedHeadInst) this.npcPedHeadInst.visible = showNpcs;
+    if (this.npcPedLeftArmInst) this.npcPedLeftArmInst.visible = showNpcs;
+    if (this.npcPedRightArmInst) this.npcPedRightArmInst.visible = showNpcs;
+    if (this.npcPedLeftLegInst) this.npcPedLeftLegInst.visible = showNpcs;
+    if (this.npcPedRightLegInst) this.npcPedRightLegInst.visible = showNpcs;
     for (let i = 0; i < this.islandPeople.length; i++) {
       this.islandPeople[i].rig.root.visible = showNpcs && this.islandPeople[i].alive;
     }
@@ -2016,6 +2037,7 @@ export class GameEngine {
     if (!z) return;
     this.stopGrapple(false);
     this.stowParachute();
+    this.clearActiveRide(false);
     this.sound.unlock();
     this.sound.playTeleport();
     this.zone = zoneId;
@@ -2304,8 +2326,85 @@ export class GameEngine {
     this.parachuteGroup.visible = false;
   }
 
+  private clearActiveRide(placeAtExit: boolean, notifyServer = true) {
+    if (!this.activeRideId) return;
+    const prevId = this.activeRideId;
+    this.activeRideId = null;
+    this.rideBoardGraceUntil = 0;
+    this.world.amusementPark.leaveRide(prevId);
+    if (notifyServer && this.serverRidesSynced) {
+      this.onRideAction?.('leave');
+    }
+    this.playerRig.body.rotation.set(0, 0, 0);
+    this.playerRig.leftLeg.rotation.x = 0;
+    this.playerRig.rightLeg.rotation.x = 0;
+    this.playerRig.leftArm.rotation.x = 0;
+    this.playerRig.rightArm.rotation.x = 0;
+    this.playerRig.root.quaternion.identity();
+    this.playerRig.root.rotation.set(0, this.playerYaw, 0);
+    if (placeAtExit) {
+      const exitYaw = this.world.amusementPark.getExitPose(prevId, this.playerPos);
+      this.playerYaw = exitYaw;
+      this.playerVel.set(0, 0, 0);
+      this.playerGrounded = true;
+      this.fallStartY = null;
+      this.fallDistance = 0;
+      this.playerRig.root.position.copy(this.playerPos);
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      this.fpWeaponGroup.visible = this.firstPerson && !this.dead && !this.spectating;
+    }
+  }
+
   public toggleEnterExitVehicle() {
     if (this.dead) return;
+    // Exit if currently riding an Amusement Park ride
+    if (this.activeRideId) {
+      const name = this.world.amusementPark.getRideName(this.activeRideId);
+      this.clearActiveRide(true, true);
+      this.sound.playCycle();
+      this.setKillFeed(`Hopped off ${name}`);
+      this.pushHudSnapshot();
+      return;
+    }
+    // Hop onto a nearby Amusement Park ride (only when at the bottom station!)
+    if (this.mode === 'foot' && !this.ridingWithId && !this.lobbyMode) {
+      const nearRide = this.world.amusementPark.getNearbyRide(this.playerPos);
+      if (nearRide) {
+        if (!nearRide.canBoard) {
+          this.setKillFeed(
+            nearRide.riderCount >= nearRide.maxSeats
+              ? `${nearRide.name} is full!`
+              : `Wait for ${nearRide.name} to return to the bottom!`
+          );
+          this.pushHudSnapshot();
+          return;
+        }
+        const boarded = this.world.amusementPark.boardRide(nearRide.id);
+        if (!boarded) {
+          this.setKillFeed(`Wait for ${nearRide.name} to return to the bottom!`);
+          this.pushHudSnapshot();
+          return;
+        }
+        this.stopGrapple(false);
+        this.stowParachute();
+        this.activeRideId = nearRide.id;
+        if (this.serverRidesSynced) {
+          this.rideBoardGraceUntil = performance.now() + 1200;
+          this.onRideAction?.('board', nearRide.id);
+        }
+        this.playerVel.set(0, 0, 0);
+        this.fallStartY = null;
+        this.fallDistance = 0;
+        this.sound.playCycle();
+        this.setKillFeed(
+          nearRide.npcRunning
+            ? `Joined NPC riders on ${nearRide.name}!`
+            : `${nearRide.name} started! Enjoy the ride!`
+        );
+        this.pushHudSnapshot();
+        return;
+      }
+    }
     // Exit if currently riding as a passenger in a teammate's vehicle
     if (this.ridingWithId) {
       const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
@@ -3851,32 +3950,62 @@ export class GameEngine {
   private writePedInstance(i: number) {
     const ta = this.npcPedTorsoInst.instanceMatrix.array as Float32Array;
     const ha = this.npcPedHeadInst.instanceMatrix.array as Float32Array;
+    const laa = this.npcPedLeftArmInst.instanceMatrix.array as Float32Array;
+    const raa = this.npcPedRightArmInst.instanceMatrix.array as Float32Array;
+    const lla = this.npcPedLeftLegInst.instanceMatrix.array as Float32Array;
+    const rla = this.npcPedRightLegInst.instanceMatrix.array as Float32Array;
     const o = i * 16;
     if (!this.npcPedAlive[i]) {
       // Zero ALL 16 matrix floats (not just diagonal) so rotated dead pedestrians never shear into flat marks
-      ta.fill(0, o, o + 16);
-      ta[o + 13] = -9999;
-      ha.fill(0, o, o + 16);
-      ha[o + 13] = -9999;
+      ta.fill(0, o, o + 16); ta[o + 13] = -9999;
+      ha.fill(0, o, o + 16); ha[o + 13] = -9999;
+      laa.fill(0, o, o + 16); laa[o + 13] = -9999;
+      raa.fill(0, o, o + 16); raa[o + 13] = -9999;
+      lla.fill(0, o, o + 16); lla[o + 13] = -9999;
+      rla.fill(0, o, o + 16); rla[o + 13] = -9999;
       return;
     }
     const yaw = this.npcPedYaw[i];
     const c = Math.cos(yaw);
     const s = Math.sin(yaw);
     const x = this.npcPedX[i];
-    const bob = Math.abs(Math.sin(this.npcPedPhase[i])) * 0.24;
+    const phase = this.npcPedPhase[i];
+    const bob = Math.abs(Math.sin(phase)) * 0.1;
     const y = this.npcPedY[i] + bob;
     const z = this.npcPedZ[i];
+    const swing = Math.sin(phase) * 0.52;
 
+    // Torso (spans y + 1.38 .. y + 2.90)
     ta[o] = c; ta[o + 1] = 0; ta[o + 2] = -s; ta[o + 3] = 0;
     ta[o + 4] = 0; ta[o + 5] = 1; ta[o + 6] = 0; ta[o + 7] = 0;
     ta[o + 8] = s; ta[o + 9] = 0; ta[o + 10] = c; ta[o + 11] = 0;
-    ta[o + 12] = x; ta[o + 13] = y + 1.56; ta[o + 14] = z; ta[o + 15] = 1;
+    ta[o + 12] = x; ta[o + 13] = y + 2.14; ta[o + 14] = z; ta[o + 15] = 1;
 
+    // Head (spans y + 2.94 .. y + 3.86)
     ha[o] = c; ha[o + 1] = 0; ha[o + 2] = -s; ha[o + 3] = 0;
     ha[o + 4] = 0; ha[o + 5] = 1; ha[o + 6] = 0; ha[o + 7] = 0;
     ha[o + 8] = s; ha[o + 9] = 0; ha[o + 10] = c; ha[o + 11] = 0;
-    ha[o + 12] = x; ha[o + 13] = y + 3.45; ha[o + 14] = z; ha[o + 15] = 1;
+    ha[o + 12] = x; ha[o + 13] = y + 3.4; ha[o + 14] = z; ha[o + 15] = 1;
+
+    // Write limb matrix pivoted at local (px, py, 0) with box center offset (0, dy, 0) and X-axis swing pitch rx
+    const writeLimb = (arr: Float32Array, px: number, py: number, dy: number, rx: number) => {
+      const cr = Math.cos(rx);
+      const sr = Math.sin(rx);
+      arr[o] = c; arr[o + 1] = 0; arr[o + 2] = -s; arr[o + 3] = 0;
+      arr[o + 4] = s * sr; arr[o + 5] = cr; arr[o + 6] = c * sr; arr[o + 7] = 0;
+      arr[o + 8] = s * cr; arr[o + 9] = -sr; arr[o + 10] = c * cr; arr[o + 11] = 0;
+      arr[o + 12] = x + c * px + s * sr * dy;
+      arr[o + 13] = y + py + cr * dy;
+      arr[o + 14] = z - s * px + c * sr * dy;
+      arr[o + 15] = 1;
+    };
+
+    // Arms pivoted at shoulders (opposite swing to legs)
+    writeLimb(laa, -0.9, 2.82, -0.64, -swing);
+    writeLimb(raa, 0.9, 2.82, -0.64, swing);
+    // Legs pivoted at hips
+    writeLimb(lla, -0.34, 1.38, -0.69, swing);
+    writeLimb(rla, 0.34, 1.38, -0.69, -swing);
   }
 
   private damageNpcCarIdx(i: number, dmg: number, label = 'Traffic Wreck') {
@@ -3890,8 +4019,9 @@ export class GameEngine {
       this.writeCarInstance(i);
       this.npcCarBodyInst.instanceMatrix.needsUpdate = true;
       this.npcCarCabinInst.instanceMatrix.needsUpdate = true;
-      this.score += 300;
-      this.setKillFeed(`${label} +300`);
+      this.score += 400;
+      this.registerWantedKill(4);
+      this.setKillFeed(`${label} +400 (4 kills)`);
       const boomPos = new THREE.Vector3(this.npcCarX[i], this.npcCarY[i] + 1.5, this.npcCarZ[i]);
       this.sound.playExplosion(0.95);
       this.screenShake = Math.max(this.screenShake, 0.35);
@@ -3929,6 +4059,10 @@ export class GameEngine {
       this.writePedInstance(i);
       this.npcPedTorsoInst.instanceMatrix.needsUpdate = true;
       this.npcPedHeadInst.instanceMatrix.needsUpdate = true;
+      this.npcPedLeftArmInst.instanceMatrix.needsUpdate = true;
+      this.npcPedRightArmInst.instanceMatrix.needsUpdate = true;
+      this.npcPedLeftLegInst.instanceMatrix.needsUpdate = true;
+      this.npcPedRightLegInst.instanceMatrix.needsUpdate = true;
       const pts = label === 'Roadkill' ? 150 : 100;
       this.score += pts;
       this.registerWantedKill();
@@ -4304,9 +4438,9 @@ export class GameEngine {
     return this.mpMode === 'solo' || this.mpMode === 'foa';
   }
 
-  private registerWantedKill() {
+  private registerWantedKill(count = 1) {
     if (!this.npcsEnabled || !this.isWantedEnabled()) return;
-    this.wantedKills++;
+    this.wantedKills += count;
     this.wantedDecayTimer = 30;
     const newStars = Math.min(5, Math.floor(this.wantedKills / 10));
     if (newStars > this.wantedStars) {
@@ -5073,18 +5207,30 @@ export class GameEngine {
   }
 
   private spawnNpcPeople() {
-    const torsoGeo = new THREE.BoxGeometry(1.36, 2.75, 0.82); // Exact 2x scale!
+    const torsoGeo = new THREE.BoxGeometry(1.32, 1.52, 0.78);
     const headGeo = new THREE.BoxGeometry(0.92, 0.92, 0.92);
+    const armGeo = new THREE.BoxGeometry(0.42, 1.36, 0.44);
+    const legGeo = new THREE.BoxGeometry(0.48, 1.38, 0.5);
     const torsoMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 });
     const headMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 });
+    const limbMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.76 });
 
     this.npcPedTorsoInst = new THREE.InstancedMesh(torsoGeo, torsoMat, NPC_PED_COUNT);
     this.npcPedHeadInst = new THREE.InstancedMesh(headGeo, headMat, NPC_PED_COUNT);
+    this.npcPedLeftArmInst = new THREE.InstancedMesh(armGeo, limbMat, NPC_PED_COUNT);
+    this.npcPedRightArmInst = new THREE.InstancedMesh(armGeo, limbMat, NPC_PED_COUNT);
+    this.npcPedLeftLegInst = new THREE.InstancedMesh(legGeo, limbMat, NPC_PED_COUNT);
+    this.npcPedRightLegInst = new THREE.InstancedMesh(legGeo, limbMat, NPC_PED_COUNT);
     this.npcPedTorsoInst.frustumCulled = false;
     this.npcPedHeadInst.frustumCulled = false;
+    this.npcPedLeftArmInst.frustumCulled = false;
+    this.npcPedRightArmInst.frustumCulled = false;
+    this.npcPedLeftLegInst.frustumCulled = false;
+    this.npcPedRightLegInst.frustumCulled = false;
 
     const shirts = [0xef4444, 0x3b82f6, 0x10b981, 0xf59e0b, 0xa855f7, 0x06b6d4, 0xf97316, 0xec4899, 0xe2e8f0, 0x84cc16];
     const skins = [0xfde68a, 0xe5b887, 0xc68642, 0x8d5524, 0xf1c27d];
+    const pants = [0x1e293b, 0x334155, 0x1e3a8a, 0x3f3f46, 0x292524];
     const tmpColor = new THREE.Color();
     let idx = 0;
 
@@ -5109,14 +5255,19 @@ export class GameEngine {
 
       tmpColor.setHex(shirts[(idx * 5) % shirts.length]);
       this.npcPedTorsoInst.setColorAt(idx, tmpColor);
+      this.npcPedLeftArmInst.setColorAt(idx, tmpColor);
+      this.npcPedRightArmInst.setColorAt(idx, tmpColor);
       tmpColor.setHex(skins[(idx * 3) % skins.length]);
       this.npcPedHeadInst.setColorAt(idx, tmpColor);
+      tmpColor.setHex(pants[(idx * 7) % pants.length]);
+      this.npcPedLeftLegInst.setColorAt(idx, tmpColor);
+      this.npcPedRightLegInst.setColorAt(idx, tmpColor);
       this.writePedInstance(idx);
       idx++;
     };
 
-    // 9,075 Pedestrians spread EVENLY across the entire 10×10 City Island grid (halved from 18,150)
-    const gridSide = 96; // 96 × 96 = 9,216 uniform cells covering [3750..8250] × [-2250..2250]
+    // 4,538 Pedestrians spread EVENLY across the entire 10×10 City Island grid (halved from 9,075)
+    const gridSide = 68; // 68 × 68 = 4,624 uniform cells covering [3750..8250] × [-2250..2250]
     const cellW = 4500 / gridSide;
     const cellD = 4500 / gridSide;
     const probe = new THREE.Vector3();
@@ -5228,13 +5379,13 @@ export class GameEngine {
       let az: number;
       let axis: 0 | 1;
       let span: number;
-      if (i < 1500) {
+      if (i < 750) {
         // Open apron promenade between main taxiway (z=5300) and runway 1 (z=5900)
         ax = -2150 + ((i * 83) % 4300);
         az = 5345 + ((i * 41) % 490);
         axis = i % 2 === 0 ? 0 : 1;
         span = 36 + (i % 34);
-      } else if (i < 2400) {
+      } else if (i < 1200) {
         // North concourse side strips between terminal & main taxiway
         ax = -2200 + ((i * 113) % 4400);
         az = 5100 + ((i * 37) % 160);
@@ -5253,11 +5404,30 @@ export class GameEngine {
 
     this.npcPedTorsoInst.instanceMatrix.needsUpdate = true;
     this.npcPedHeadInst.instanceMatrix.needsUpdate = true;
+    this.npcPedLeftArmInst.instanceMatrix.needsUpdate = true;
+    this.npcPedRightArmInst.instanceMatrix.needsUpdate = true;
+    this.npcPedLeftLegInst.instanceMatrix.needsUpdate = true;
+    this.npcPedRightLegInst.instanceMatrix.needsUpdate = true;
     if (this.npcPedTorsoInst.instanceColor) this.npcPedTorsoInst.instanceColor.needsUpdate = true;
     if (this.npcPedHeadInst.instanceColor) this.npcPedHeadInst.instanceColor.needsUpdate = true;
+    if (this.npcPedLeftArmInst.instanceColor) this.npcPedLeftArmInst.instanceColor.needsUpdate = true;
+    if (this.npcPedRightArmInst.instanceColor) this.npcPedRightArmInst.instanceColor.needsUpdate = true;
+    if (this.npcPedLeftLegInst.instanceColor) this.npcPedLeftLegInst.instanceColor.needsUpdate = true;
+    if (this.npcPedRightLegInst.instanceColor) this.npcPedRightLegInst.instanceColor.needsUpdate = true;
     this.npcPedTorsoInst.computeBoundingSphere();
     this.npcPedHeadInst.computeBoundingSphere();
-    this.scene.add(this.npcPedTorsoInst, this.npcPedHeadInst);
+    this.npcPedLeftArmInst.computeBoundingSphere();
+    this.npcPedRightArmInst.computeBoundingSphere();
+    this.npcPedLeftLegInst.computeBoundingSphere();
+    this.npcPedRightLegInst.computeBoundingSphere();
+    this.scene.add(
+      this.npcPedTorsoInst,
+      this.npcPedHeadInst,
+      this.npcPedLeftArmInst,
+      this.npcPedRightArmInst,
+      this.npcPedLeftLegInst,
+      this.npcPedRightLegInst
+    );
   }
 
   private spawnAmbientHelicopters() {
@@ -5508,6 +5678,10 @@ export class GameEngine {
     if (pedDirty) {
       this.npcPedTorsoInst.instanceMatrix.needsUpdate = true;
       this.npcPedHeadInst.instanceMatrix.needsUpdate = true;
+      this.npcPedLeftArmInst.instanceMatrix.needsUpdate = true;
+      this.npcPedRightArmInst.instanceMatrix.needsUpdate = true;
+      this.npcPedLeftLegInst.instanceMatrix.needsUpdate = true;
+      this.npcPedRightLegInst.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -5574,6 +5748,16 @@ export class GameEngine {
 
     // Keep world alive even on start screen showcase orbit (disabled in Infection mode)
     this.updateNpcs(dt);
+    // Update Amusement Park rides (auto-starts with NPCs after 2 min idle!)
+    const rideEvt = this.world.amusementPark.update(dt, this.elapsed, this.activeRideId, this.npcsEnabled);
+    if (rideEvt.finishedRideId && this.activeRideId === rideEvt.finishedRideId) {
+      const name = this.world.amusementPark.getRideName(rideEvt.finishedRideId);
+      this.clearActiveRide(true);
+      this.setKillFeed(`${name} finished! Hope you enjoyed the ride!`);
+      this.pushHudSnapshot();
+    } else if (rideEvt.npcStartedRideName && this.zone === 'amusement') {
+      this.setKillFeed(`NPCs boarded the ${rideEvt.npcStartedRideName}!`);
+    }
     if (this.npcsEnabled) {
       for (const ah of this.ambientHelis) {
         ah.angle += ah.speed * dt;
@@ -5838,7 +6022,9 @@ export class GameEngine {
     this.nearbyInteractPrompt = null;
     this.nearbyTeammateDriverId = null;
     this.nearbyTeammateLabel = null;
-    if (this.ridingWithId) {
+    if (this.activeRideId) {
+      this.nearbyInteractPrompt = `Riding ${this.world.amusementPark.getRideName(this.activeRideId)} · Press E to hop off`;
+    } else if (this.ridingWithId) {
       const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
       if (!driver || !driver.alive || !driver.vehicleKind || !this.isTeammate(driver)) {
         this.ridingWithId = null;
@@ -5849,8 +6035,22 @@ export class GameEngine {
       }
     } else if (this.mode === 'foot') {
       let foundPrompt: string | null = null;
-      // Check teammate-driven vehicles FIRST so you can easily hop into a swooping Blackbird!
-      for (const rp of this.remotePlayers) {
+      // Check Amusement Park rides FIRST so players can always hop right on at the bottom!
+      const nearRide = this.world.amusementPark.getNearbyRide(this.playerPos);
+      if (nearRide) {
+        const capLabel = this.serverRidesSynced ? ` (${nearRide.riderCount}/${nearRide.maxSeats})` : '';
+        if (!nearRide.canBoard) {
+          foundPrompt = nearRide.riderCount >= nearRide.maxSeats
+            ? `${nearRide.name} is full${capLabel}`
+            : `${nearRide.name} is moving — wait for it to reach the bottom`;
+        } else {
+          foundPrompt = nearRide.npcRunning
+            ? `Press E to join ${nearRide.name}${capLabel} (NPCs riding)`
+            : `Press E to ride ${nearRide.name}${capLabel}`;
+        }
+      }
+      // Check teammate-driven vehicles next so you can easily hop into a swooping Blackbird!
+      if (!foundPrompt) for (const rp of this.remotePlayers) {
         if (!rp.alive || !rp.vehicleKind || !this.isTeammate(rp)) continue;
         const maxDist = rp.vehicleKind === 'aircraft' || rp.vehicleKind === 'boat' ? 30 : 18;
         if (this.playerPos.distanceTo(_v3.set(rp.x, rp.y, rp.z)) < maxDist) {
@@ -5907,6 +6107,32 @@ export class GameEngine {
   }
 
   private updateFoot(dt: number) {
+    // If riding an Amusement Park ride, lock player safely into the moving seat!
+    if (this.activeRideId) {
+      this.world.amusementPark.getPlayerSeatPose(
+        this.activeRideId,
+        this.rideSeatPos,
+        this.rideSeatQuat,
+        this.rideEyeOffset
+      );
+      this.playerPos.copy(this.rideSeatPos);
+      this.playerVel.set(0, 0, 0);
+      this.playerGrounded = true;
+      this.fallStartY = null;
+      this.fallDistance = 0;
+      this.inWater = false;
+      this.rideEulerTmp.setFromQuaternion(this.rideSeatQuat, 'YXZ');
+      this.playerYaw = this.rideEulerTmp.y;
+      this.playerRig.root.position.copy(this.rideSeatPos);
+      this.playerRig.root.quaternion.copy(this.rideSeatQuat);
+      // Natural seated pose with legs forward and arms holding lap bar/rails
+      this.playerRig.leftLeg.rotation.x = -1.45;
+      this.playerRig.rightLeg.rotation.x = -1.45;
+      this.playerRig.leftArm.rotation.x = -0.65;
+      this.playerRig.rightArm.rotation.x = -0.65;
+      this.playerRig.root.visible = !this.firstPerson && !this.dead && !this.spectating;
+      return;
+    }
     // If riding as a passenger in a teammate's vehicle, track their vehicle smoothly!
     if (this.ridingWithId) {
       const driver = this.remotePlayers.find((p) => p.id === this.ridingWithId);
@@ -7325,11 +7551,17 @@ export class GameEngine {
         const ridingVehMesh = this.ridingWithId ? this.remoteEntries.get(this.ridingWithId)?.vehicleMesh ?? null : null;
         this.setHiddenFpVehicle(ridingVehMesh);
 
-        const eye = _camTarget.set(
-          this.playerPos.x + shakeX * 0.14,
-          this.playerPos.y + 2.38 + shakeY * 0.14,
-          this.playerPos.z
-        );
+        const eye = this.activeRideId
+          ? _camTarget
+              .copy(this.rideEyeOffset)
+              .applyQuaternion(this.rideSeatQuat)
+              .add(this.rideSeatPos)
+              .add(_v2.set(shakeX * 0.12, shakeY * 0.12, 0))
+          : _camTarget.set(
+              this.playerPos.x + shakeX * 0.14,
+              this.playerPos.y + 3.42 + shakeY * 0.14,
+              this.playerPos.z
+            );
         const cosP = Math.cos(this.camPitch);
         _fwd.set(
           -Math.sin(this.camYaw) * cosP,
@@ -7350,7 +7582,8 @@ export class GameEngine {
           !this.spectating &&
           !this.isPropHuntHider() &&
           !this.myPropDisguised &&
-          !this.isPropHuntSeekerWaiting();
+          !this.isPropHuntSeekerWaiting() &&
+          !this.activeRideId;
         if (this.fpWeaponGroup.visible) {
           this.fpWeaponBob += dt * (moving ? (isSprinting ? 14 : 9) : 1.5);
           const bobAmp = moving && !isAiming ? (isSprinting ? 0.042 : 0.025) : 0.004;
@@ -7484,20 +7717,52 @@ export class GameEngine {
     let height = 5.4;
     let targetFov = 62;
 
-    if (this.mode === 'foot') {
+    if (this.mode === 'foot' && this.activeRideId) {
+      _camTarget.copy(this.playerPos).add(_v2.set(0, 2.8, 0));
+      const dyn = this.world.amusementPark.getRideDynamics(this.activeRideId);
+      const speedFovBoost = dyn.speedRatio * (this.activeRideId === 'mega' ? 18 : this.activeRideId === 'coaster' ? 14 : 7);
+      if (this.activeRideId === 'mega') {
+        dist = 30 + dyn.speedRatio * 5;
+        height = 11.5;
+        targetFov = 68 + speedFovBoost;
+      } else if (this.activeRideId === 'coaster') {
+        dist = 27 + dyn.speedRatio * 4;
+        height = 10;
+        targetFov = 64 + speedFovBoost;
+      } else if (this.activeRideId === 'kiddie') {
+        dist = 22 + dyn.speedRatio * 2;
+        height = 8.2;
+        targetFov = 62 + speedFovBoost;
+      } else if (this.activeRideId === 'skytower') {
+        dist = 34;
+        height = 9;
+        targetFov = 68;
+      } else {
+        dist = 26;
+        height = 6;
+        targetFov = 66;
+      }
+      // Subtle steel-rail rumble at high speed & faint rhythmic chain-lift click wobble
+      if (this.activeRideId === 'kiddie' || this.activeRideId === 'coaster' || this.activeRideId === 'mega') {
+        const rumble = dyn.onLift
+          ? 0.025
+          : dyn.speedRatio * dyn.speedRatio * (this.activeRideId === 'mega' ? 0.16 : this.activeRideId === 'coaster' ? 0.1 : 0.035);
+        this.screenShake = Math.max(this.screenShake, rumble);
+      }
+    } else if (this.mode === 'foot') {
       const isAiming = this.rightMouseDown;
       const isSniper = this.activeWeaponSlot === 6;
       if (isAiming) {
-        const rightX = Math.cos(this.camYaw) * (isSniper ? 0.1 : 1.05);
-        const rightZ = -Math.sin(this.camYaw) * (isSniper ? 0.1 : 1.05);
-        _camTarget.copy(this.playerPos).add(_v2.set(rightX, isSniper ? 2.15 : 2.05, rightZ));
-        dist = isSniper ? 1.6 : 4.2;
-        height = 0.4;
+        const rightX = Math.cos(this.camYaw) * (isSniper ? 0.12 : 1.45);
+        const rightZ = -Math.sin(this.camYaw) * (isSniper ? 0.12 : 1.45);
+        _camTarget.copy(this.playerPos).add(_v2.set(rightX, isSniper ? 3.25 : 3.05, rightZ));
+        dist = isSniper ? 1.8 : 4.8;
+        height = 0.45;
         targetFov = isSniper ? 18 : 38;
       } else {
-        _camTarget.copy(this.playerPos).add(_v2.set(0, 2.2, 0));
-        dist = 10.5;
-        height = 4.6;
+        _camTarget.copy(this.playerPos).add(_v2.set(0, 3.0, 0));
+        dist = 12.0;
+        height = 5.2;
         targetFov = this.keys.has('ControlLeft') || this.keys.has('ControlRight') ? 68 : 62;
       }
     } else if (this.mode === 'car' && this.activeCarIndex >= 0) {
@@ -8072,6 +8337,42 @@ export class GameEngine {
     this.onLocalDeath = cb;
   }
 
+  public setOnRideAction(cb: (action: 'board' | 'leave', rideId?: AmusementRideId) => void) {
+    this.onRideAction = cb;
+  }
+
+  public syncMultiplayerRides(
+    rides: RideSyncMap | null,
+    serverNowMs: number,
+    localPlayerId: string | null
+  ) {
+    this.serverRidesSynced = rides !== null;
+    this.world.amusementPark.applyServerRides(rides, serverNowMs, localPlayerId);
+
+    if (!rides || !localPlayerId) return;
+    let serverMyRide: AmusementRideId | null = null;
+    for (const rid of ['ferris', 'kiddie', 'coaster', 'mega', 'skytower'] as AmusementRideId[]) {
+      if (rides[rid]?.riders?.includes(localPlayerId)) {
+        serverMyRide = rid;
+        break;
+      }
+    }
+    if (serverMyRide) {
+      this.activeRideId = serverMyRide;
+      this.rideBoardGraceUntil = 0;
+    } else if (this.activeRideId && performance.now() > this.rideBoardGraceUntil) {
+      this.clearActiveRide(true, false);
+    }
+  }
+
+  public finishActiveRideFromServer(rideId: AmusementRideId) {
+    if (this.activeRideId !== rideId) return;
+    const name = this.world.amusementPark.getRideName(rideId);
+    this.clearActiveRide(true, false);
+    this.setKillFeed(`${name} finished! Hope you enjoyed the ride!`);
+    this.pushHudSnapshot();
+  }
+
   public setMultiplayerContext(mode: string, myTeamId: string | null, myRole?: 'fighter' | 'hunter' | 'prop' | 'survivor' | 'infected') {
     this.mpMode = mode;
     this.myTeamId = myTeamId;
@@ -8444,6 +8745,8 @@ export class GameEngine {
           targetVehiclePitch: rp.vehiclePitch,
           targetVehicleYaw: rp.vehicleYaw,
           targetVehicleRoll: rp.vehicleRoll,
+          rideId: rp.rideId ?? null,
+          wasOnRide: false,
           color: rp.color,
         };
         this.remoteEntries.set(rp.id, entry);
@@ -8465,6 +8768,7 @@ export class GameEngine {
       entry.targetVehiclePitch = rp.vehiclePitch;
       entry.targetVehicleYaw = rp.vehicleYaw;
       entry.targetVehicleRoll = rp.vehicleRoll;
+      entry.rideId = rp.rideId ?? null;
       entry.root.visible = rp.alive;
 
       const isProp = rp.role === 'prop';
@@ -8673,13 +8977,34 @@ export class GameEngine {
     this.punchInviteCooldown = Math.max(0, this.punchInviteCooldown - dt);
     const alpha = Math.min(1, dt * 14);
     const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.006);
-    for (const entry of this.remoteEntries.values()) {
-      entry.root.position.lerp(entry.targetPos, alpha);
-      if (entry.vehicleMesh && entry.vehicleMesh.visible) {
-        entry.root.rotation.order = 'YXZ';
-        entry.root.rotation.set(entry.targetVehiclePitch, entry.targetVehicleYaw, entry.targetVehicleRoll);
+    for (const [id, entry] of this.remoteEntries.entries()) {
+      const onRide = Boolean(entry.rideId && !(entry.vehicleMesh && entry.vehicleMesh.visible));
+      if (onRide && entry.rideId) {
+        const seatIdx = this.world.amusementPark.getRemoteSeatIndex(entry.rideId, id);
+        this.world.amusementPark.getSeatPoseForIndex(entry.rideId, seatIdx, _v1, _q1);
+        entry.root.position.copy(_v1);
+        entry.root.quaternion.copy(_q1);
+        entry.charRig.leftLeg.rotation.x = -1.45;
+        entry.charRig.rightLeg.rotation.x = -1.45;
+        entry.charRig.leftArm.rotation.x = -0.65;
+        entry.charRig.rightArm.rotation.x = -0.65;
+        entry.wasOnRide = true;
       } else {
-        entry.root.rotation.set(0, entry.targetYaw, 0);
+        if (entry.wasOnRide) {
+          entry.wasOnRide = false;
+          entry.charRig.leftLeg.rotation.x = 0;
+          entry.charRig.rightLeg.rotation.x = 0;
+          entry.charRig.leftArm.rotation.x = 0;
+          entry.charRig.rightArm.rotation.x = 0;
+          entry.root.quaternion.identity();
+        }
+        entry.root.position.lerp(entry.targetPos, alpha);
+        if (entry.vehicleMesh && entry.vehicleMesh.visible) {
+          entry.root.rotation.order = 'YXZ';
+          entry.root.rotation.set(entry.targetVehiclePitch, entry.targetVehicleYaw, entry.targetVehicleRoll);
+        } else {
+          entry.root.rotation.set(0, entry.targetYaw, 0);
+        }
       }
       if (entry.teamHighlight.visible) {
         (entry.teamBeacon.material as THREE.MeshBasicMaterial).opacity = 0.14 + pulse * 0.16;

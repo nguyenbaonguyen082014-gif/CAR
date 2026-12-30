@@ -7,7 +7,8 @@ export type ZoneId =
   | 'glacier'
   | 'volcano'
   | 'jungle'
-  | 'cyber';
+  | 'cyber'
+  | 'amusement';
 
 export type MultiplayerMode =
   | 'foa'
@@ -18,6 +19,17 @@ export type MultiplayerMode =
   | 'infection';
 
 export type PropDisguiseKind = 'crate' | 'barrel' | 'rock' | 'tree' | 'cone' | 'car_prop';
+
+export type AmusementRideId = 'ferris' | 'kiddie' | 'coaster' | 'mega' | 'skytower';
+
+export interface RideSyncItem {
+  state: 'idle' | 'running';
+  startedAt: number;
+  isNpcRun: boolean;
+  riders: string[];
+}
+
+export type RideSyncMap = Record<AmusementRideId, RideSyncItem>;
 
 export interface AuthUser {
   id: string;
@@ -81,6 +93,7 @@ export interface RemotePlayerView {
   vehicleRoll: number;
   vehicleSpeedMph: number;
   ridingWithId: string | null;
+  rideId?: AmusementRideId | null;
   pvpLockSec?: number;
   stunSec?: number;
 }

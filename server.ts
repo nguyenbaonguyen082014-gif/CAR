@@ -9,6 +9,53 @@ import { WebSocket, WebSocketServer } from 'ws';
 type PlayMode = 'foot' | 'car' | 'bike' | 'boat' | 'aircraft';
 type MultiplayerMode = 'foa' | 'battle_royale' | 'last_man_standing' | 'sniper_wars' | 'prop_hunt' | 'infection';
 type PropDisguiseKind = 'crate' | 'barrel' | 'rock' | 'tree' | 'cone' | 'car_prop';
+type AmusementRideId = 'ferris' | 'kiddie' | 'coaster' | 'mega' | 'skytower';
+
+const RIDE_IDS: AmusementRideId[] = ['ferris', 'kiddie', 'coaster', 'mega', 'skytower'];
+const VALID_RIDES = new Set<AmusementRideId>(RIDE_IDS);
+const RIDE_DURATIONS_MS: Record<AmusementRideId, number> = {
+  ferris: 21000,
+  kiddie: 32000,
+  coaster: 28000,
+  mega: 20000,
+  skytower: 12000,
+};
+const RIDE_MAX_SEATS: Record<AmusementRideId, number> = {
+  ferris: 12,
+  kiddie: 12,
+  coaster: 12,
+  mega: 12,
+  skytower: 8,
+};
+const RIDE_IDLE_NPC_MS = 120000;
+
+interface RideServerState {
+  state: 'idle' | 'running';
+  startedAt: number;
+  lastIdleAt: number;
+  isNpcRun: boolean;
+  riders: string[];
+}
+
+function createInitialRides(now = Date.now()): Record<AmusementRideId, RideServerState> {
+  return {
+    ferris: { state: 'idle', startedAt: 0, lastIdleAt: now, isNpcRun: false, riders: [] },
+    kiddie: { state: 'idle', startedAt: 0, lastIdleAt: now, isNpcRun: false, riders: [] },
+    coaster: { state: 'idle', startedAt: 0, lastIdleAt: now, isNpcRun: false, riders: [] },
+    mega: { state: 'idle', startedAt: 0, lastIdleAt: now, isNpcRun: false, riders: [] },
+    skytower: { state: 'idle', startedAt: 0, lastIdleAt: now, isNpcRun: false, riders: [] },
+  };
+}
+
+function isRideAtBottomServer(id: AmusementRideId, ride: RideServerState, now: number): boolean {
+  if (ride.state === 'idle') return true;
+  const elapsedSec = Math.max(0, (now - ride.startedAt) / 1000);
+  if (id === 'ferris') return elapsedSec <= 2.2 || elapsedSec >= 18.8;
+  if (id === 'kiddie') return elapsedSec <= 2.4 || elapsedSec >= 29.6;
+  if (id === 'coaster') return elapsedSec <= 1.8 || elapsedSec >= 26.2;
+  if (id === 'mega') return elapsedSec <= 1.4 || elapsedSec >= 18.6;
+  return elapsedSec <= 1.2 || elapsedSec >= 9.6;
+}
 
 const VALID_MODES = new Set<MultiplayerMode>([
   'foa',
@@ -115,6 +162,7 @@ interface RoomPlayer {
   vehicleRoll: number;
   vehicleSpeedMph: number;
   ridingWithId: string | null;
+  rideId: AmusementRideId | null;
   lastHitAt: number;
   lastRamAt: number;
   pvpLockUntil: number;
@@ -139,6 +187,7 @@ interface RoomState {
   propHuntPhase: 'hiding' | 'searching';
   players: Map<string, RoomPlayer>;
   teams: Map<string, TeamRecord>;
+  rides: Record<AmusementRideId, RideServerState>;
 }
 
 // ---------- Supabase Access Token Verification (no secret keys required) ----------
@@ -257,10 +306,37 @@ function getOrCreateRoom(mode: MultiplayerMode, roomId: string): RoomState {
       propHuntPhase: 'hiding',
       players: new Map(),
       teams: new Map(),
+      rides: createInitialRides(Date.now()),
     };
     rooms.set(key, room);
   }
   return room;
+}
+
+function removePlayerFromAllRides(room: RoomState, playerId: string) {
+  const player = room.players.get(playerId);
+  if (player) player.rideId = null;
+  for (const id of RIDE_IDS) {
+    const ride = room.rides[id];
+    const idx = ride.riders.indexOf(playerId);
+    if (idx !== -1) {
+      ride.riders.splice(idx, 1);
+    }
+  }
+}
+
+function serializeRides(room: RoomState) {
+  const out = {} as Record<AmusementRideId, { state: 'idle' | 'running'; startedAt: number; isNpcRun: boolean; riders: string[] }>;
+  for (const id of RIDE_IDS) {
+    const r = room.rides[id];
+    out[id] = {
+      state: r.state,
+      startedAt: r.startedAt,
+      isNpcRun: r.isNpcRun,
+      riders: r.riders.slice(),
+    };
+  }
+  return out;
 }
 
 function sanitizeTeamName(raw: unknown, fallback: string): string {
@@ -361,6 +437,7 @@ function startRound(room: RoomState) {
   room.stormZ = (Math.random() - 0.5) * 800;
   room.stormRadius = 9000;
   room.peakPlayers = room.players.size;
+  room.rides = createInitialRides(Date.now());
 
   const list = Array.from(room.players.values());
   const initialInfectedIdx = room.mode === 'infection' && list.length > 0
@@ -386,6 +463,7 @@ function startRound(room: RoomState) {
     p.vehicleKind = null;
     p.vehicleIndex = -1;
     p.ridingWithId = null;
+    p.rideId = null;
     p.mode = 'foot';
     p.isDisguised = false;
 
@@ -436,6 +514,7 @@ function returnRoomToLobby(room: RoomState) {
   room.restartTimer = 0;
   room.propHuntPhase = 'hiding';
   room.peakPlayers = room.players.size;
+  room.rides = createInitialRides(Date.now());
   const lobbyOrigin = LOBBY_SPAWNS[room.mode];
   const list = Array.from(room.players.values());
   list.forEach((p, idx) => {
@@ -448,6 +527,7 @@ function returnRoomToLobby(room: RoomState) {
     p.vehicleKind = null;
     p.vehicleIndex = -1;
     p.ridingWithId = null;
+    p.rideId = null;
     p.mode = 'foot';
     p.isDisguised = false;
     p.x = lobbyOrigin.x + (Math.random() - 0.5) * 10;
@@ -509,6 +589,7 @@ function broadcastRoom(room: RoomState) {
       vehicleRoll: p.vehicleRoll,
       vehicleSpeedMph: p.vehicleSpeedMph,
       ridingWithId: p.ridingWithId,
+      rideId: p.rideId,
       pvpLockSec: Math.max(0, Math.ceil((p.pvpLockUntil - Date.now()) / 1000)),
       stunSec: Math.max(0, Math.ceil((p.stunUntil - Date.now()) / 1000)),
     };
@@ -538,6 +619,7 @@ function broadcastRoom(room: RoomState) {
 
   const msg = JSON.stringify({
     type: 'state',
+    serverTime: Date.now(),
     mode: room.mode,
     roomId: room.roomId,
     status: room.status,
@@ -551,6 +633,7 @@ function broadcastRoom(room: RoomState) {
     survivorCount,
     players,
     teams,
+    rides: serializeRides(room),
   });
 
   for (const p of room.players.values()) {
@@ -569,6 +652,7 @@ function leaveCurrentRoom(ws: WebSocket) {
     if (leaving) {
       removePlayerFromTeam(room, leaving);
     }
+    removePlayerFromAllRides(room, info.playerId);
     for (const other of room.players.values()) {
       if (other.ridingWithId === info.playerId) {
         other.ridingWithId = null;
@@ -724,6 +808,34 @@ setInterval(() => {
             }
           }
         }
+      }
+    }
+
+    // Authoritative amusement park ride completion & 2-minute idle NPC auto-start
+    const nowMs = Date.now();
+    for (const id of RIDE_IDS) {
+      const ride = room.rides[id];
+      if (ride.state === 'running') {
+        if (nowMs - ride.startedAt >= RIDE_DURATIONS_MS[id]) {
+          const finishedRiders = ride.riders.slice();
+          ride.state = 'idle';
+          ride.startedAt = 0;
+          ride.lastIdleAt = nowMs;
+          ride.isNpcRun = false;
+          ride.riders = [];
+          for (const rid of finishedRiders) {
+            const rp = room.players.get(rid);
+            if (rp) {
+              rp.rideId = null;
+              sendJson(rp.ws, { type: 'ride_finished', rideId: id });
+            }
+          }
+        }
+      } else if (room.status === 'active' && nowMs - ride.lastIdleAt >= RIDE_IDLE_NPC_MS) {
+        ride.state = 'running';
+        ride.startedAt = nowMs;
+        ride.isNpcRun = true;
+        ride.riders = [];
       }
     }
 
@@ -884,6 +996,7 @@ async function main() {
           vehicleRoll: 0,
           vehicleSpeedMph: 0,
           ridingWithId: null,
+          rideId: null,
           lastHitAt: 0,
           lastRamAt: 0,
           pvpLockUntil: 0,
@@ -949,6 +1062,46 @@ async function main() {
             player.isDisguised = true;
             broadcastRoom(room);
           }
+        }
+        return;
+      }
+
+      if (type === 'ride_board') {
+        if (!player.alive || room.status === 'lobby') return;
+        const rawRide = String(msg.rideId || '') as AmusementRideId;
+        if (!VALID_RIDES.has(rawRide)) return;
+        const nowMs = Date.now();
+        const ride = room.rides[rawRide];
+        if (!isRideAtBottomServer(rawRide, ride, nowMs)) {
+          sendJson(ws, { type: 'notice', text: 'Wait for that ride to return to the bottom!' });
+          return;
+        }
+        if (ride.riders.length >= RIDE_MAX_SEATS[rawRide]) {
+          sendJson(ws, { type: 'notice', text: 'That ride is full!' });
+          return;
+        }
+        removePlayerFromAllRides(room, player.id);
+        player.ridingWithId = null;
+        player.vehicleKind = null;
+        player.vehicleIndex = -1;
+        player.mode = 'foot';
+        if (ride.state === 'idle') {
+          ride.state = 'running';
+          ride.startedAt = nowMs;
+          ride.isNpcRun = false;
+        }
+        if (!ride.riders.includes(player.id)) {
+          ride.riders.push(player.id);
+        }
+        player.rideId = rawRide;
+        broadcastRoom(room);
+        return;
+      }
+
+      if (type === 'ride_leave') {
+        if (player.rideId) {
+          removePlayerFromAllRides(room, player.id);
+          broadcastRoom(room);
         }
         return;
       }
@@ -1189,6 +1342,7 @@ async function main() {
         player.score = 0;
         player.deaths++;
         player.ridingWithId = null;
+        removePlayerFromAllRides(room, player.id);
         if (room.mode === 'foa') {
           player.respawnTimer = 3.0;
         }
@@ -1257,6 +1411,7 @@ async function main() {
           target.score = 0;
           target.deaths++;
           player.kills++;
+          removePlayerFromAllRides(room, target.id);
           if (room.mode === 'foa') {
             target.respawnTimer = 3.0;
           }
@@ -1327,6 +1482,7 @@ async function main() {
             target.vehicleKind = null;
             target.vehicleIndex = -1;
             target.ridingWithId = null;
+            removePlayerFromAllRides(room, target.id);
             target.mode = 'foot';
             sendJson(target.ws, { type: 'infected', by: player.username, cause });
             for (const other of room.players.values()) {
@@ -1355,6 +1511,7 @@ async function main() {
           target.score = 0;
           target.deaths++;
           player.kills++;
+          removePlayerFromAllRides(room, target.id);
           if (room.mode === 'foa') {
             target.respawnTimer = 3.0;
           }
